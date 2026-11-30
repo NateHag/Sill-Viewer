@@ -15,7 +15,6 @@ pub struct State {
     pub status: String,
     pub connected: bool,
     pub bitrate: Option<i64>,
-    pub sharp: Option<bool>,
     pub fps120: bool,
     pub fit: Option<bool>,
     pub fullscreen: bool,
@@ -33,7 +32,6 @@ pub struct Tray {
     connect_items: Vec<MenuItem>,
     quality: Submenu,
     presets: Vec<(i64, CheckMenuItem)>,
-    sharp: CheckMenuItem,
     fps120: CheckMenuItem,
     fit: CheckMenuItem,
     fullscreen: CheckMenuItem,
@@ -93,7 +91,6 @@ impl Tray {
             quality.append(&it).map_err(|e| e.to_string())?;
             presets.push((b, it));
         }
-        let sharp = CheckMenuItem::with_id("sharp", "Sharp (full resolution)", false, true, None);
         let fps120 = CheckMenuItem::with_id("fps120", "120 fps", false, false, None);
         let fit = CheckMenuItem::with_id("fit", "Fit screen to this window", false, false, None);
         let fullscreen = CheckMenuItem::with_id("fullscreen", "Full screen", false, false, None);
@@ -101,7 +98,7 @@ impl Tray {
         let quit = MenuItem::with_id("quit", "Quit Sill Viewer", true, None);
         let menu = Menu::new();
         let sep = || PredefinedMenuItem::separator();
-        menu.append_items(&[&status, &sep(), &show, &connect, &disconnect, &sep(), &quality, &sharp, &fps120,
+        menu.append_items(&[&status, &sep(), &show, &connect, &disconnect, &sep(), &quality, &fps120,
                             &fit, &match_screen, &fullscreen, &sep(), &quit]).map_err(|e| e.to_string())?;
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -134,11 +131,11 @@ impl Tray {
                 show_window(&c);
             }
         }));
-        Ok(Tray { _icon: icon, status, disconnect, connect, connect_items: Vec::new(), quality, presets, sharp, fps120,
+        Ok(Tray { _icon: icon, status, disconnect, connect, connect_items: Vec::new(), quality, presets, fps120,
                   fit, fullscreen, match_screen, rx, shown: None })
     }
 
-    /// The menu's commands since the last call: "disconnect", "connect:<id>", "bitrate:<n>", "sharp",
+    /// The menu's commands since the last call: "disconnect", "connect:<id>", "bitrate:<n>",
     /// "fps120", "fit", "match", "fullscreen", "quit" ("show" is handled already).
     pub fn commands(&self) -> Vec<String> {
         self.rx.try_iter().collect()
@@ -154,8 +151,6 @@ impl Tray {
         for (b, it) in &self.presets {
             it.set_checked(st.bitrate == Some(*b));
         }
-        self.sharp.set_enabled(st.connected && st.sharp.is_some());
-        self.sharp.set_checked(st.sharp.unwrap_or(false));
         self.fps120.set_enabled(st.connected);
         self.fps120.set_checked(st.fps120);
         self.fit.set_enabled(st.connected && st.fit.is_some());

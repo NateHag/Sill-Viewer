@@ -4,7 +4,7 @@ use crate::identity::Identity;
 use crate::tls::{self, TlsConn};
 use crate::wire;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -66,12 +66,14 @@ impl Session {
         let (clip_tx, clip_rx) = channel::<String>();
         let events_out = events.clone();
         // The worst frame age (host send to here, in ms; the clocks are assumed in sync) since the
-        // last stats report.
+        // last stats report, and the latest measured RTT (-1 until a pong arrives).
         let age_max = Arc::new(AtomicU32::new(0));
+        let rtt_ms = Arc::new(AtomicI64::new(-1));
 
         {
             let (conn, alive, frames, wake) = (conn.clone(), alive.clone(), frames.clone(), wake.clone());
             let age_max_r = age_max.clone();
+            let rtt_ms_r = rtt_ms.clone();
             let sill_clip_r = sill_clip.clone();
             let listed_r = listed.clone();
             let mut incoming = crate::files::Incoming::default();
@@ -123,7 +125,11 @@ impl Session {
                         wire::PONG => {
                             if m.payload.len() == 8 {
                                 let sent = f64::from_bits(u64::from_be_bytes(m.payload[..8].try_into().unwrap()));
-                                let _ = events.send(Event::Rtt((start.elapsed().as_secs_f64() - sent) * 1000.0));
+                                let ms = (start.elapsed().as_secs_f64() - sent) * 1000.0;
+                                if ms.is_finite() && (0.0..=60_000.0).contains(&ms) {
+                                    rtt_ms_r.store(ms.round() as i64, Ordering::Relaxed);
+                                    let _ = events.send(Event::Rtt(ms));
+                                }
                             }
                         }
                         wire::FILE_START | wire::FILE_DATA | wire::FILE_END | wire::FILE_CANCEL => {
@@ -157,7 +163,7 @@ impl Session {
             }).map_err(|e| e.to_string())?;
         }
         {
-            let (conn, alive, frames, age_max) = (conn.clone(), alive.clone(), frames.clone(), age_max.clone());
+            let (conn, alive, frames, age_max, rtt_ms) = (conn.clone(), alive.clone(), frames.clone(), age_max.clone(), rtt_ms.clone());
             std::thread::Builder::new().name("session ping".into()).spawn(move || {
                 let mut tick = 0u32;
                 let mut last_frames = frames.load(Ordering::Relaxed);
@@ -173,7 +179,8 @@ impl Session {
                         let fps = n.wrapping_sub(last_frames);
                         last_frames = n;
                         let age = age_max.swap(0, Ordering::Relaxed);
-                        let stats = json!({"fps": fps, "frameAgeMs": if fps > 0 { age as i64 } else { -1 }, "rttMs": -1,
+                        let stats = json!({"fps": fps, "frameAgeMs": if fps > 0 { age as i64 } else { -1 },
+                                           "rttMs": rtt_ms.load(Ordering::Relaxed),
                                            "device": format!("Sill Viewer ({})", crate::os_name()),
                                            "frameAgeMaxMs": if fps > 0 { age as i64 } else { -1 }});
                         let _ = conn.send(&wire::json(wire::CLIENT_STATS, &stats));

@@ -89,8 +89,8 @@ def check():
     ok(shutil.which("qrencode") is not None, "qrencode (QR codes in `sill-linux pair`, optional)")
     try:
         gi.require_version("AyatanaAppIndicator3", "0.1")
-        from gi.repository import AyatanaAppIndicator3  # noqa: F401
-        ok(True, "tray icon library (AyatanaAppIndicator3)")
+        from gi.repository import AyatanaAppIndicator3
+        ok(AyatanaAppIndicator3 is not None, "tray icon library (AyatanaAppIndicator3)")
     except (ValueError, ImportError):
         ok(False, "tray icon library: install gir1.2-ayatanaappindicator3-0.1")
     ext = subprocess.run(["sh", "-c", "gnome-extensions list --enabled 2>/dev/null | grep -i appindicator"],

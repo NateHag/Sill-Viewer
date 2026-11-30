@@ -153,9 +153,6 @@ class Tray:
         self.radio(sub, choices, s.get("bitrate"), lambda v: self.set(bitrate=v))
         sub = self.submenu(menu, "Frame rate")
         self.radio(sub, [(60, "Up to 60 fps"), (120, "Up to 120 fps")], s.get("maxFPS"), lambda v: self.set(maxFPS=v))
-        sub = self.submenu(menu, "Resolution")
-        self.radio(sub, [(2.0, "Sharp (full resolution)"), (1.0, "Standard (half, for slow links)")],
-                   s.get("captureScale"), lambda v: self.set(captureScale=v))
         gpus = st.get("encodeGPUs") or []
         if gpus:
             sub = self.submenu(menu, "Encode on")

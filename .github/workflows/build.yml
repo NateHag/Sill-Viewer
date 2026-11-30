@@ -37,7 +37,7 @@ jobs:
           path: viewer/target/SillViewer-windows.zip
 
   mac:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Build
@@ -61,6 +61,7 @@ jobs:
       - name: Build
         working-directory: viewer
         run: |
+          cargo test
           cargo build --release
           mkdir -p target/sill-viewer-linux
           cp target/release/sill-viewer README.md target/sill-viewer-linux/
@@ -77,7 +78,7 @@ jobs:
       - name: Check the Linux host
         run: |
           python3 -m pip install --quiet pyflakes
-          python3 -m pyflakes linux-host/sill_linux || true
+          python3 -m pyflakes linux-host/sill_linux
           bash -n linux-host/install.sh
           tar -czf sill-linux.tar.gz -C . linux-host
       - uses: actions/upload-artifact@v4

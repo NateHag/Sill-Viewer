@@ -133,6 +133,7 @@ class Host:
         self.fit_target = None        # (connector, width, height) last asked for
         self.dmabuf_bad = False       # GPU frames from a virtual screen failed once: copy instead
         self.using_dmabuf = False
+        self.input_lock = threading.RLock()
         self.input_state = {}        # session -> {"keys": set(), "buttons": set(), "finish": source id}
         self.bus = None
         self.mutter = False
@@ -262,7 +263,8 @@ class Host:
             return
         with self.lock:
             self.sessions.add(s)
-            self.input_state[s] = {"keys": set(), "buttons": set(), "finish": None, "scroll_open": False}
+            with self.input_lock:
+                self.input_state[s] = {"keys": set(), "buttons": set(), "finish": None, "scroll_open": False}
             self.idle_since = None
         s.send(wire.jmsg(wire.WINDOW_LIST, self.window_list()))
         s.send(wire.jmsg(wire.HOST_SETTINGS, self.settings_state()))
@@ -278,7 +280,8 @@ class Host:
             inc.close()      # half-received files are deleted
         with self.lock:
             self.sessions.discard(s)
-            self.input_state.pop(s, None)
+            with self.input_lock:
+                self.input_state.pop(s, None)
             if not self.sessions:
                 self.idle_since = time.monotonic()
         self.schedule_apply()
@@ -835,121 +838,129 @@ class Host:
 
     def _input(self, s, ev):
         cap = self.capture
-        st = self.input_state.get(s)
-        if st is None or not isinstance(ev, dict):
+        if not isinstance(ev, dict):
             return
-        size = self._frame_size()
-        if self.args.trace_input and ("pointer" in ev or "scroll" in ev or "scrollGesture" in ev):
-            log.info("input: %s", ev)          # pointer and scroll only: keys and text are never logged
-        elif os.environ.get("SILL_TEST_LOG_KEYS") == "1" and "key" in ev:
-            log.info("input: %s", ev)          # tests only, set by hand
-        if "pointer" in ev:
-            p = ev["pointer"]
-            action = p.get("_0")
-            if cap is None:
+        with self.input_lock:
+            st = self.input_state.get(s)
+            if st is None:
                 return
-            # A pointer event always ends any scroll still open, so the app under the pointer never
-            # takes later moves as part of a finger scroll.
-            self._close_scroll(st, cap)
-            if size is not None:
-                k = self._virtual_scale()
-                x = min(max(float(p.get("x", 0)), 0.0), 1.0) * (size[0] - 1) / k
-                y = min(max(float(p.get("y", 0)), 0.0), 1.0) * (size[1] - 1) / k
-                cap.motion(x, y)
-            button = {"leftDown": (mutter.BTN_LEFT, True), "leftUp": (mutter.BTN_LEFT, False),
-                      "rightDown": (mutter.BTN_RIGHT, True), "rightUp": (mutter.BTN_RIGHT, False)}.get(action)
-            if button:
-                cap.button(*button)
-                (st["buttons"].add if button[1] else st["buttons"].discard)(button[0])
-        elif "scroll" in ev and cap is not None and size is not None:
-            sc = ev["scroll"]
-            k = self.args.scroll_speed / self._logical_scale()
-            dx = -float(sc.get("dx", 0)) * size[0] * k
-            dy = -float(sc.get("dy", 0)) * size[1] * k
-            self._cancel_finish(st)
-            if dx or dy:
-                cap.axis(dx, dy)
-                st["scroll_open"] = True
-        elif "scrollGesture" in ev and cap is not None:
-            phase = ev["scrollGesture"].get("_0")
-            if phase == "began":
+            size = self._frame_size()
+            if self.args.trace_input and ("pointer" in ev or "scroll" in ev or "scrollGesture" in ev):
+                log.info("input: %s", ev)          # pointer and scroll only: keys and text are never logged
+            elif os.environ.get("SILL_TEST_LOG_KEYS") == "1" and "key" in ev:
+                log.info("input: %s", ev)          # tests only, set by hand
+            if "pointer" in ev:
+                p = ev["pointer"]
+                action = p.get("_0")
+                if cap is None:
+                    return
+                # A pointer event always ends any scroll still open, so the app under the pointer never
+                # takes later moves as part of a finger scroll.
                 self._close_scroll(st, cap)
-            elif phase == "momentumBegan":
+                if size is not None:
+                    k = self._virtual_scale()
+                    x = min(max(float(p.get("x", 0)), 0.0), 1.0) * (size[0] - 1) / k
+                    y = min(max(float(p.get("y", 0)), 0.0), 1.0) * (size[1] - 1) / k
+                    cap.motion(x, y)
+                button = {"leftDown": (mutter.BTN_LEFT, True), "leftUp": (mutter.BTN_LEFT, False),
+                          "rightDown": (mutter.BTN_RIGHT, True), "rightUp": (mutter.BTN_RIGHT, False)}.get(action)
+                if button:
+                    cap.button(*button)
+                    (st["buttons"].add if button[1] else st["buttons"].discard)(button[0])
+            elif "scroll" in ev and cap is not None and size is not None:
+                sc = ev["scroll"]
+                k = self.args.scroll_speed / self._logical_scale()
+                dx = -float(sc.get("dx", 0)) * size[0] * k
+                dy = -float(sc.get("dy", 0)) * size[1] * k
                 self._cancel_finish(st)
-            elif phase == "ended":
-                def finish():
-                    st["finish"] = None
+                if dx or dy:
+                    cap.axis(dx, dy)
+                    st["scroll_open"] = True
+            elif "scrollGesture" in ev and cap is not None:
+                phase = ev["scrollGesture"].get("_0")
+                if phase == "began":
                     self._close_scroll(st, cap)
-                    return False
-                self._cancel_finish(st)
-                st["finish"] = GLib.timeout_add(80, finish)
-            elif phase == "momentumEnded":
-                self._close_scroll(st, cap)
-        elif "key" in ev and cap is not None:
-            k = ev["key"]
-            code = keymap.evdev_code(int(k.get("hidUsage", 0)), self.args.command_key)
-            if code is None:
-                return
-            down = bool(k.get("down"))
-            if down or code in st["keys"]:
-                cap.key(code, down)
-                (st["keys"].add if down else st["keys"].discard)(code)
-        elif "text" in ev and cap is not None:
-            text = ev["text"].get("_0", "")
-            for code in [c for c in st["keys"] if c in keymap.MODIFIER_CODES]:
-                cap.key(code, False)
-                st["keys"].discard(code)
-            for ch in text[:1000]:
-                special = {"\n": keymap.KEY_ENTER, "\r": keymap.KEY_ENTER, "\t": keymap.KEY_TAB,
-                           "\b": keymap.KEY_BACKSPACE}.get(ch)
-                if special:
-                    cap.key(special, True)
-                    cap.key(special, False)
-                else:
-                    sym = keymap.keysym_for(ch)
-                    cap.keysym(sym, True)
-                    cap.keysym(sym, False)
+                elif phase == "momentumBegan":
+                    self._cancel_finish(st)
+                elif phase == "ended":
+                    def finish():
+                        with self.input_lock:
+                            st["finish"] = None
+                            c = self.capture
+                            if c is not None:
+                                self._close_scroll(st, c)
+                        return False
+                    self._cancel_finish(st)
+                    st["finish"] = GLib.timeout_add(80, finish)
+                elif phase == "momentumEnded":
+                    self._close_scroll(st, cap)
+            elif "key" in ev and cap is not None:
+                k = ev["key"]
+                code = keymap.evdev_code(int(k.get("hidUsage", 0)), self.args.command_key)
+                if code is None:
+                    return
+                down = bool(k.get("down"))
+                if down or code in st["keys"]:
+                    cap.key(code, down)
+                    (st["keys"].add if down else st["keys"].discard)(code)
+            elif "text" in ev and cap is not None:
+                text = ev["text"].get("_0", "")
+                for code in [c for c in st["keys"] if c in keymap.MODIFIER_CODES]:
+                    cap.key(code, False)
+                    st["keys"].discard(code)
+                for ch in text[:1000]:
+                    special = {"\n": keymap.KEY_ENTER, "\r": keymap.KEY_ENTER, "\t": keymap.KEY_TAB,
+                               "\b": keymap.KEY_BACKSPACE}.get(ch)
+                    if special:
+                        cap.key(special, True)
+                        cap.key(special, False)
+                    else:
+                        sym = keymap.keysym_for(ch)
+                        cap.keysym(sym, True)
+                        cap.keysym(sym, False)
 
     def _cancel_finish(self, st):
-        src, st["finish"] = st.get("finish"), None
-        if src is not None:
-            GLib.source_remove(src)
+        with self.input_lock:
+            src, st["finish"] = st.get("finish"), None
+            if src is not None:
+                GLib.source_remove(src)
 
     def _close_scroll(self, st, cap):
-        self._cancel_finish(st)
-        if st.get("scroll_open"):
-            st["scroll_open"] = False
-            cap.axis(0, 0, mutter.AXIS_FINISH_X | mutter.AXIS_FINISH_Y)
+        with self.input_lock:
+            self._cancel_finish(st)
+            if st.get("scroll_open"):
+                st["scroll_open"] = False
+                cap.axis(0, 0, mutter.AXIS_FINISH_X | mutter.AXIS_FINISH_Y)
 
     def _release_input(self, s):
-        st = self.input_state.get(s)
-        cap = self.capture
-        if not st or cap is None:
-            return
-        for code in list(st["keys"]):
-            cap.key(code, False)
-        for b in list(st["buttons"]):
-            cap.button(b, False)
-        st["keys"].clear()
-        st["buttons"].clear()
-        self._close_scroll(st, cap)
+        with self.input_lock:
+            st = self.input_state.get(s)
+            cap = self.capture
+            if not st or cap is None:
+                return
+            for code in list(st["keys"]):
+                cap.key(code, False)
+            for b in list(st["buttons"]):
+                cap.button(b, False)
+            st["keys"].clear()
+            st["buttons"].clear()
+            self._close_scroll(st, cap)
 
     def release_everything(self):
         """Lets go of every key and button the devices may hold, and every modifier and mouse button
         whether or not this host thinks it is down: a stuck Ctrl or Super turns your own clicks on
         this computer into Ctrl-clicks or Super-clicks, which look like clicks that do nothing."""
-        cap = self.capture
-        if cap is None:
-            return
-        with self.lock:
-            sessions = list(self.input_state)
-        for s in sessions:
-            self._release_input(s)
-        for code in keymap.MODIFIER_CODES:
-            cap.key(code, False)
-        for b in (mutter.BTN_LEFT, mutter.BTN_RIGHT, mutter.BTN_MIDDLE):
-            cap.button(b, False)
-        log.info("released every key and button")
+        with self.input_lock:
+            cap = self.capture
+            if cap is None:
+                return
+            for s in list(self.input_state):
+                self._release_input(s)
+            for code in keymap.MODIFIER_CODES:
+                cap.key(code, False)
+            for b in (mutter.BTN_LEFT, mutter.BTN_RIGHT, mutter.BTN_MIDDLE):
+                cap.button(b, False)
+            log.info("released every key and button")
 
     # --- the control socket (for `sill-linux pair`, `status`, `forget`) -------------------------
     def _control_server(self):
