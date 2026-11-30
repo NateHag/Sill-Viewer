@@ -59,7 +59,9 @@ fn hw_device() -> Option<(usize, String)> {
             let ok = unsafe { ffi::av_hwdevice_ctx_create(&mut dev, t, std::ptr::null(), std::ptr::null_mut(), 0) } == 0;
             if ok {
                 let name = format!("{t:?}").replace("AV_HWDEVICE_TYPE_", "").to_lowercase();
-                let _ = tx.send(Some((dev as usize, name)));
+                if tx.send(Some((dev as usize, name))).is_err() {
+                    unsafe { ffi::av_buffer_unref(&mut dev) };
+                }
                 return;
             }
         }
@@ -197,7 +199,6 @@ pub fn spawn(rx: Receiver<VideoPacket>, shared: Arc<Mutex<Shared>>, wake: Arc<dy
             if let Err(e) = dec.dec.send_packet(&packet) {
                 log::warn!("send_packet: {e}");
                 errors += 1;
-                log::warn!("decode: {e}");
                 if errors > 5 && use_hw {
                     log::warn!("hardware decoding fails here; switching to software");
                     use_hw = false;

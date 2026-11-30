@@ -4,7 +4,6 @@ From the viewer: dropped files arrive as FILE_START / FILE_DATA / FILE_END and a
 Downloads folder (a ".part" file until the end, so a broken transfer never looks complete).
 To the viewer: on FILE_REQUEST, the files copied here (Ctrl+C in Files) are sent the same way.
 """
-import json
 import logging
 import os
 import struct
@@ -60,69 +59,84 @@ class Incoming:
             return
         top = downloads_dir()
         first, sep, rest = rel.partition(os.sep)
-        if not sep:
-            dest = unique_path(os.path.join(top, rel))
-        else:
-            # A folder keeps its shape; if its name is taken, the whole folder gets " (1)".
-            key = msg.get("root")
-            folder = self.folders.get(key)
-            if folder is None:
-                folder = self.folders[key] = unique_path(os.path.join(top, first))
-            dest = os.path.join(folder, rest)
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        try:
-            f = open(dest + ".part", "wb")
-        except OSError as e:
-            status(s, f"Could not save {rel}: {e.strerror}")
-            s.send(wire.jmsg(wire.FILE_CANCEL, {"id": tid}))
-            return
         with self.lock:
+            if not sep:
+                dest = unique_path(os.path.join(top, rel))
+            else:
+                # A folder keeps its shape; if its name is taken, the whole folder gets " (1)".
+                key = msg.get("root")
+                folder = self.folders.get(key)
+                if folder is None:
+                    folder = self.folders[key] = unique_path(os.path.join(top, first))
+                dest = os.path.join(folder, rest)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            try:
+                f = open(dest + ".part", "wb")
+            except OSError as e:
+                status(s, f"Could not save {rel}: {e.strerror}")
+                s.send(wire.jmsg(wire.FILE_CANCEL, {"id": tid}))
+                return
             self.open[tid] = [f, dest, size, 0]
 
     def data(self, s, payload):
         if len(payload) < 4:
             return
         tid = struct.unpack(">I", payload[:4])[0]
+        err = None
+        name = None
         with self.lock:
             t = self.open.get(tid)
-        if t is None:
-            return
-        try:
-            t[0].write(payload[4:])
-            t[3] += len(payload) - 4
-        except OSError as e:
-            self._drop(tid)
-            status(s, f"Could not save {os.path.basename(t[1])}: {e.strerror}")
+            if t is None:
+                return
+            try:
+                t[0].write(payload[4:])
+                t[3] += len(payload) - 4
+            except OSError as e:
+                err = e.strerror
+                name = os.path.basename(t[1])
+                self._drop_locked(tid)
+        if err is not None:
+            status(s, f"Could not save {name}: {err}")
             s.send(wire.jmsg(wire.FILE_CANCEL, {"id": tid}))
 
     def end(self, s, msg):
         tid = msg.get("id")
         with self.lock:
             t = self.open.pop(tid, None)
-        if t is None:
-            return
-        f, dest, size, got = t
-        f.close()
-        if got != size:
-            os.unlink(dest + ".part")
-            status(s, f"{os.path.basename(dest)} did not arrive whole")
-            return
-        os.replace(dest + ".part", dest)
-        log.info("received %s (%d bytes)", dest, size)
-        self.saved.append(dest)
-        if msg.get("last"):
-            n = len(self.saved)
-            where = os.path.dirname(self.saved[0]) if n == 1 else downloads_dir()
-            status(s, f"Saved {n} file{'s' if n != 1 else ''} to {where}")
-            self.saved = []
-            self.folders = {}
+            if t is None:
+                return
+            f, dest, size, got = t
+            f.close()
+            if got != size:
+                try:
+                    os.unlink(dest + ".part")
+                except OSError:
+                    pass
+                status(s, f"{os.path.basename(dest)} did not arrive whole")
+                return
+            try:
+                os.replace(dest + ".part", dest)
+            except OSError as e:
+                try:
+                    os.unlink(dest + ".part")
+                except OSError:
+                    pass
+                status(s, f"Could not save {os.path.basename(dest)}: {e.strerror}")
+                return
+            log.info("received %s (%d bytes)", dest, size)
+            self.saved.append(dest)
+            if msg.get("last"):
+                n = len(self.saved)
+                where = os.path.dirname(self.saved[0]) if n == 1 else downloads_dir()
+                status(s, f"Saved {n} file{'s' if n != 1 else ''} to {where}")
+                self.saved = []
+                self.folders = {}
 
     def cancel(self, msg):
         self._drop(msg.get("id"))
 
-    def _drop(self, tid):
-        with self.lock:
-            t = self.open.pop(tid, None)
+    def _drop_locked(self, tid):
+        t = self.open.pop(tid, None)
         if t is not None:
             t[0].close()
             try:
@@ -130,9 +144,14 @@ class Incoming:
             except OSError:
                 pass
 
+    def _drop(self, tid):
+        with self.lock:
+            self._drop_locked(tid)
+
     def close(self):
-        for tid in list(self.open):
-            self._drop(tid)
+        with self.lock:
+            for tid in list(self.open):
+                self._drop_locked(tid)
 
 
 def _walk(paths):

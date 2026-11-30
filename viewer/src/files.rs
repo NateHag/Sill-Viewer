@@ -107,7 +107,15 @@ impl Incoming {
                     let _ = std::fs::remove_file(part(&dest));
                     return Some(format!("{} did not arrive whole", dest.display()));
                 }
-                let _ = std::fs::rename(part(&dest), &dest);
+                if let Err(e) = std::fs::rename(part(&dest), &dest) {
+                    log::warn!("rename {} -> {}: {e}", part(&dest).display(), dest.display());
+                    let _ = std::fs::remove_file(part(&dest));
+                    if v["last"] == true {
+                        self.saved.clear();
+                        self.folders.clear();
+                    }
+                    return Some(format!("Could not save {}: {e}", dest.display()));
+                }
                 log::info!("received {}", dest.display());
                 self.saved.push(dest);
                 if v["last"] == true {

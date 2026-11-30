@@ -80,6 +80,7 @@ struct Live {
     sent_viewport: (f32, f32, u32, u32, u32, u32),
     match_screen: bool,
     sent_mods: Modifiers,
+    keys_down: Vec<u32>,
     buttons_down: Vec<&'static str>,
     scroll_open: Option<Instant>,
     last_pos: (f64, f64),
@@ -169,7 +170,6 @@ impl App {
                 st.status = format!("Connected to {}", live.mac_name);
                 st.connected = true;
                 st.bitrate = s.and_then(|s| s["bitrate"].as_i64());
-                st.sharp = s.and_then(|s| s["captureScale"].as_f64()).map(|c| c >= 1.5);
                 st.fps120 = live.fps == 120;
                 st.fit = live.settings.as_ref().filter(|v| v["virtualDisplayAvailable"] == true)
                     .map(|v| v["settings"]["virtualDisplay"] == true);
@@ -247,10 +247,6 @@ impl App {
                 }
                 live.sent_viewport = (0.0, 0.0, 0, 0, 0, 0);     // sends the new rate with the next frame
             }
-            "sharp" => {
-                let sharp = live.settings.as_ref().and_then(|v| v["settings"]["captureScale"].as_f64()).unwrap_or(2.0) >= 1.5;
-                setting(live, "captureScale", json!(if sharp { 1.0 } else { 2.0 }));
-            }
             "fit" => {
                 let on = live.settings.as_ref().map(|v| v["settings"]["virtualDisplay"] == true).unwrap_or(false);
                 setting(live, "virtualDisplay", json!(!on));
@@ -315,7 +311,7 @@ impl App {
                 Box::new(Live {
                     session, events: ev_rx, shared, windows: vec![], active: json!({"none": {}}), mac_name: t.name.clone(), machines: vec![], switch_to: None, note: None, auto_pick: None, listed: false, pan: (0.5, 0.5), files_ok: false,
                     settings: None, rtt: 0.0, sent_viewport: (0.0, 0.0, 0, 0, 0, 0), match_screen: false, sent_mods: Modifiers::NONE,
-                    buttons_down: vec![], scroll_open: None, last_pos: (0.5, 0.5), token: 0, fps: 60,
+                    keys_down: vec![], buttons_down: vec![], scroll_open: None, last_pos: (0.5, 0.5), token: 0, fps: 60,
                     cursor_in_video: false, fullscreen: false, os_fullscreen: None,
                     bar_hold: None, bar_shown: false, bar_bottom: 0.0, bar_last_y: f32::MAX,
                 })
@@ -466,8 +462,10 @@ impl App {
             ui.add(egui::TextEdit::singleline(&mut self.manual).hint_text("192.168.1.20:7456").desired_width(220.0));
             if ui.button("Connect").clicked() && !self.manual.trim().is_empty() {
                 let addr = self.manual.trim().to_string();
-                let addr = if addr.contains(':') && !addr.starts_with('[') && addr.matches(':').count() == 1 || addr.contains("]:") {
+                let addr = if (addr.contains(':') && !addr.starts_with('[') && addr.matches(':').count() == 1) || addr.contains("]:") {
                     addr
+                } else if addr.parse::<std::net::Ipv6Addr>().is_ok() {
+                    format!("[{addr}]:7456")
                 } else {
                     format!("{addr}:7456")
                 };
@@ -699,7 +697,7 @@ fn stream(ctx: &egui::Context, live: &mut Live, target: &Target) -> Option<Strin
         egui::TopBottomPanel::top("bar").show(ctx, |ui| bar(ctx, ui, live, &mut leave));
     }
 
-    egui::CentralPanel::default().frame(egui::Frame::none().fill(Color32::BLACK)).show(ctx, |ui| {
+    let video_id = egui::CentralPanel::default().frame(egui::Frame::none().fill(Color32::BLACK)).show(ctx, |ui| {
         let avail = ui.available_rect_before_wrap();
         let (vw, vh) = live.shared.lock().unwrap().size;
         // The whole picture's rectangle: fitted, or zoomed (then larger than the window, and panned
@@ -709,8 +707,10 @@ fn stream(ctx: &egui::Context, live: &mut Live, target: &Target) -> Option<Strin
             let fit = (avail.width() / vw as f32).min(avail.height() / vh as f32);
             let s = if zoom() == 0 { fit } else { zoom() as f32 / 100.0 / ctx.pixels_per_point() };
             let size = Vec2::new(vw as f32 * s, vh as f32 * s);
-            if let Some(p) = ctx.input(|i| i.pointer.hover_pos()).filter(|p| avail.contains(*p)) {
-                live.pan = ((p.x - avail.min.x) / avail.width(), (p.y - avail.min.y) / avail.height());
+            if avail.width() > 0.0 && avail.height() > 0.0 {
+                if let Some(p) = ctx.input(|i| i.pointer.hover_pos()).filter(|p| avail.contains(*p)) {
+                    live.pan = ((p.x - avail.min.x) / avail.width(), (p.y - avail.min.y) / avail.height());
+                }
             }
             let x = if size.x <= avail.width() { avail.center().x - size.x / 2.0 } else { avail.min.x - live.pan.0 * (size.x - avail.width()) };
             let y = if size.y <= avail.height() { avail.center().y - size.y / 2.0 } else { avail.min.y - live.pan.1 * (size.y - avail.height()) };
@@ -719,8 +719,12 @@ fn stream(ctx: &egui::Context, live: &mut Live, target: &Target) -> Option<Strin
             avail
         };
         let shown = rect.intersect(avail);
-        let crop = [(shown.min.x - rect.min.x) / rect.width(), (shown.min.y - rect.min.y) / rect.height(),
-                    (shown.max.x - rect.min.x) / rect.width(), (shown.max.y - rect.min.y) / rect.height()];
+        let crop = if rect.width() > 0.0 && rect.height() > 0.0 {
+            [(shown.min.x - rect.min.x) / rect.width(), (shown.min.y - rect.min.y) / rect.height(),
+             (shown.max.x - rect.min.x) / rect.width(), (shown.max.y - rect.min.y) / rect.height()]
+        } else {
+            [0.0, 0.0, 1.0, 1.0]
+        };
         let resp = ui.allocate_rect(avail, egui::Sense::click_and_drag());
         if vw > 0 && shown.width() > 0.0 && shown.height() > 0.0 {
             ui.painter().add(egui_wgpu::Callback::new_paint_callback(shown, VideoCallback { shared: live.shared.clone(), crop }));
@@ -750,7 +754,8 @@ fn stream(ctx: &egui::Context, live: &mut Live, target: &Target) -> Option<Strin
             live.session.viewport(vp.0 as f64, vp.1 as f64, vp.2, pixels, ppp_now);
         }
         handle_input(ctx, live, rect, resp.hovered() || resp.dragged(), &mut leave);
-    });
+        resp.id
+    }).inner;
 
     // Full screen hides the bar. Holding the pointer at the top edge brings it back over the
     // picture, as in the Mac's Screen Sharing; it goes away when the pointer leaves it. Over the
@@ -769,6 +774,23 @@ fn stream(ctx: &egui::Context, live: &mut Live, target: &Target) -> Option<Strin
                 });
             });
         live.bar_bottom = r.response.rect.bottom();
+    }
+
+    // Keep keyboard focus locked to the remote screen whenever no toolbar menu is open, so Tab,
+    // arrows, Escape, Space and Enter go to the remote machine instead of cycling/clicking the bar.
+    if !ctx.memory(|m| m.any_popup_open()) {
+        ctx.memory_mut(|m| {
+            m.request_focus(video_id);
+            m.set_focus_lock_filter(
+                video_id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
     }
 
     if live.scroll_open.is_some_and(|t| t.elapsed() > Duration::from_millis(150)) {
@@ -821,10 +843,6 @@ fn bar(ctx: &egui::Context, ui: &mut egui::Ui, live: &mut Live, leave: &mut Opti
                     }
                 }
             });
-            let retina = s["captureScale"].as_f64().unwrap_or(2.0) >= 1.5;
-            if ui.selectable_label(retina, "Sharp").on_hover_text("Full resolution (Retina). Off: half, for slow links.").clicked() {
-                setting(live, "captureScale", json!(if retina { 1.0 } else { 2.0 }));
-            }
             let z = zoom();
             egui::ComboBox::from_id_salt("zoom")
                 .selected_text(ZOOMS.iter().find(|x| x.0 == z).map_or(format!("{z}%"), |x| x.1.to_string()))
@@ -909,12 +927,17 @@ fn fullscreen_bar_wanted(ctx: &egui::Context, live: &mut Live) -> bool {
 }
 
 fn handle_input(ctx: &egui::Context, live: &mut Live, rect: Rect, over: bool, leave: &mut Option<String>) {
+    let fallback = live.last_pos;
     let to_frac = |p: Pos2| -> (f64, f64) {
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return fallback;
+        }
         (((p.x - rect.min.x) / rect.width()).clamp(0.0, 1.0) as f64, ((p.y - rect.min.y) / rect.height()).clamp(0.0, 1.0) as f64)
     };
     let (events, mods, focused) = ctx.input(|i| (i.events.clone(), i.modifiers, i.focused));
-    if !focused {
-        // Leaving the window lets go of everything, so no key or button stays down on the host.
+    let popup_open = ctx.memory(|m| m.any_popup_open());
+    if !focused || popup_open {
+        // Leaving the window or opening a toolbar menu lets go of everything, so no key or button stays down on the host.
         release_all(live);
         return;
     }
@@ -947,7 +970,7 @@ fn handle_input(ctx: &egui::Context, live: &mut Live, rect: Rect, over: bool, le
                 live.session.input(input::pointer(action, live.last_pos.0, live.last_pos.1));
                 if pressed { live.buttons_down.push(down) } else { live.buttons_down.retain(|b| *b != down) }
             }
-            egui::Event::MouseWheel { unit, delta, .. } if over => {
+            egui::Event::MouseWheel { unit, delta, .. } if over && rect.width() > 0.0 && rect.height() > 0.0 => {
                 let px = match unit {
                     egui::MouseWheelUnit::Point => delta,
                     egui::MouseWheelUnit::Line => delta * 40.0,
@@ -974,6 +997,13 @@ fn handle_input(ctx: &egui::Context, live: &mut Live, rect: Rect, over: bool, le
                     continue;   // the host's own key repeat runs while the key is down
                 }
                 if let Some(u) = input::hid(physical_key.unwrap_or(key)) {
+                    if pressed {
+                        if !live.keys_down.contains(&u) {
+                            live.keys_down.push(u);
+                        }
+                    } else {
+                        live.keys_down.retain(|k| *k != u);
+                    }
                     live.session.input(input::key(u, pressed, &modifiers));
                 }
             }
@@ -999,6 +1029,9 @@ fn tap(live: &Live, key: egui::Key, mods: &Modifiers) {
 
 fn release_all(live: &mut Live) {
     let none = Modifiers::NONE;
+    for u in std::mem::take(&mut live.keys_down) {
+        live.session.input(input::key(u, false, &none));
+    }
     for (usage, down) in input::modifier_changes(&live.sent_mods, &none) {
         live.session.input(input::key(usage, down, &none));
     }
