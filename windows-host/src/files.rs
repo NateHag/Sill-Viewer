@@ -9,8 +9,20 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
+
+static DOWNLOADS_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_downloads_dir(dir: PathBuf) {
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = DOWNLOADS_DIR_OVERRIDE.set(dir);
+}
 
 pub fn downloads_dir() -> PathBuf {
+    if let Some(d) = DOWNLOADS_DIR_OVERRIDE.get() {
+        let _ = std::fs::create_dir_all(d);
+        return d.clone();
+    }
     let d = dirs::download_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
         .unwrap_or_else(|| PathBuf::from("."));

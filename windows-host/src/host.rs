@@ -540,7 +540,11 @@ impl Host {
             .map(|p| p.frames.load(Ordering::Relaxed))
             .unwrap_or(0);
         inner.fail_count = if frames == 0 { inner.fail_count + 1 } else { 0 };
-        let delay = Duration::from_secs_f64((0.5 * 2f64.powi(inner.fail_count.min(4) as i32)).min(8.0));
+        let delay = if inner.fail_count == 0 {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs_f64((0.35 * 1.6f64.powi(inner.fail_count.min(4) as i32)).min(2.0))
+        };
         inner.retry_after = Some(Instant::now() + delay);
         inner.running = None;
         inner.pipeline = None;

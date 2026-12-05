@@ -8,13 +8,14 @@
 use crate::display::MonitorInfo;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
-    VIRTUAL_KEY,
+    MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
+    KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC_EX, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -182,6 +183,7 @@ struct SessionInput {
 pub struct InputController {
     command_key: CommandKey,
     sessions: HashMap<u64, SessionInput>,
+    last_desktop_sync: Option<Instant>,
 }
 
 impl InputController {
@@ -189,6 +191,21 @@ impl InputController {
         Self {
             command_key,
             sessions: HashMap::new(),
+            last_desktop_sync: None,
+        }
+    }
+
+    /// Keep the calling (windowless) input thread attached to whichever desktop is currently active
+    /// (`Default`, `Winlogon` lock screen, or UAC prompt).
+    fn sync_desktop(&mut self, force: bool) {
+        let due = force
+            || self
+                .last_desktop_sync
+                .map(|t| t.elapsed() >= Duration::from_millis(150))
+                .unwrap_or(true);
+        if due {
+            let _ = crate::service::attach_input_desktop();
+            self.last_desktop_sync = Some(Instant::now());
         }
     }
 
@@ -228,6 +245,7 @@ impl InputController {
     }
 
     pub fn handle(&mut self, sid: u64, ev: &Value, monitor: Option<&MonitorInfo>) {
+        self.sync_desktop(false);
         let Some(st) = self.sessions.get_mut(&sid) else { return };
 
         if let Some(p) = ev.get("pointer").and_then(|v| v.as_object()) {
@@ -310,9 +328,23 @@ impl InputController {
                         send_scancode(SC_BACKSPACE, true);
                         send_scancode(SC_BACKSPACE, false);
                     }
-                    _ => send_unicode_char(ch),
+                    _ => send_text_char(ch),
                 }
             }
+        }
+    }
+}
+
+fn send_inputs_with_retry(inputs: &[INPUT]) {
+    if inputs.is_empty() {
+        return;
+    }
+    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent == 0 {
+        // Desktop may have just transitioned (Default <-> Winlogon): re-attach and retry once.
+        let _ = crate::service::attach_input_desktop();
+        unsafe {
+            SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
         }
     }
 }
@@ -343,7 +375,7 @@ fn move_pointer(mon: &MonitorInfo, x: f64, y: f64) {
                 },
             },
         };
-        SendInput(&[inp], std::mem::size_of::<INPUT>() as i32);
+        send_inputs_with_retry(&[inp]);
     }
 }
 
@@ -369,9 +401,7 @@ fn send_mouse_button(btn: MouseBtn, down: bool) {
             },
         },
     };
-    unsafe {
-        SendInput(&[inp], std::mem::size_of::<INPUT>() as i32);
-    }
+    send_inputs_with_retry(&[inp]);
 }
 
 fn send_wheel(delta: i32, horizontal: bool) {
@@ -388,9 +418,7 @@ fn send_wheel(delta: i32, horizontal: bool) {
             },
         },
     };
-    unsafe {
-        SendInput(&[inp], std::mem::size_of::<INPUT>() as i32);
-    }
+    send_inputs_with_retry(&[inp]);
 }
 
 fn send_scancode(sc: Scancode, down: bool) {
@@ -413,9 +441,52 @@ fn send_scancode(sc: Scancode, down: bool) {
             },
         },
     };
-    unsafe {
-        SendInput(&[inp], std::mem::size_of::<INPUT>() as i32);
+    send_inputs_with_retry(&[inp]);
+}
+
+/// Inject a single character from Sill's `"text"` event.
+/// Uses real scancodes (via `VkKeyScanW` + `MapVirtualKeyW`) for characters on the current keyboard
+/// layout so Windows Lock Screen PIN/password fields and games accept mobile onscreen keyboard input,
+/// falling back to `KEYEVENTF_UNICODE` for arbitrary Unicode symbols/emoji.
+fn send_text_char(ch: char) {
+    if (ch as u32) <= 0xFFFF {
+        let vk_res = unsafe { VkKeyScanW(ch as u16) };
+        if vk_res != -1 {
+            let vk = (vk_res & 0xFF) as u32;
+            let shift_state = ((vk_res >> 8) & 0xFF) as u8;
+            let vsc = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) };
+            let code = (vsc & 0xFF) as u16;
+            if code != 0 {
+                let extended = matches!(vsc & 0xFF00, 0xE000 | 0xE100);
+                let sc = Scancode { code, extended };
+                let need_shift = (shift_state & 1) != 0;
+                let need_ctrl = (shift_state & 2) != 0;
+                let need_alt = (shift_state & 4) != 0;
+                if need_shift {
+                    send_scancode(SC_LSHIFT, true);
+                }
+                if need_ctrl {
+                    send_scancode(SC_LCTRL, true);
+                }
+                if need_alt {
+                    send_scancode(SC_LALT, true);
+                }
+                send_scancode(sc, true);
+                send_scancode(sc, false);
+                if need_alt {
+                    send_scancode(SC_LALT, false);
+                }
+                if need_ctrl {
+                    send_scancode(SC_LCTRL, false);
+                }
+                if need_shift {
+                    send_scancode(SC_LSHIFT, false);
+                }
+                return;
+            }
+        }
     }
+    send_unicode_char(ch);
 }
 
 fn send_unicode_char(ch: char) {
@@ -448,7 +519,5 @@ fn send_unicode_char(ch: char) {
             },
         });
     }
-    unsafe {
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
+    send_inputs_with_retry(&inputs);
 }

@@ -1,10 +1,13 @@
 //! Native Win32 system tray icon, context menu, clipboard/display listeners,
 //! "Start at Login" registry helper, and GDI QR pairing window.
 
+use crate::files;
 use crate::host::Host;
+use crate::identity;
 use crate::pairing::{PairEvent, PairUiInfo};
+use crate::service;
 use qrcode::{Color, QrCode};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -29,10 +32,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetSystemMetrics, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON,
-    ICONINFO, IDC_ARROW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    MSG, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    RegisterWindowMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage,
+    CW_USEDEFAULT, HICON, ICONINFO, IDC_ARROW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_CAPTION,
     WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU,
 };
@@ -42,12 +45,15 @@ const WM_SHOW_QR: u32 = WM_APP + 2;
 const WM_HIDE_QR: u32 = WM_APP + 3;
 const WM_UPDATE_TRAY: u32 = WM_APP + 4;
 const WM_BALLOON: u32 = WM_APP + 5;
+const WM_QUIT_UI: u32 = WM_APP + 6;
 
 const CMD_PAIR: usize = 1001;
 const CMD_PAUSE: usize = 1002;
 const CMD_RELEASE: usize = 1003;
 const CMD_AUTOSTART: usize = 1004;
 const CMD_QUIT: usize = 1005;
+const CMD_INSTALL_SERVICE: usize = 1006;
+const CMD_UNINSTALL_SERVICE: usize = 1007;
 const CMD_FORGET_BASE: usize = 2000;
 
 struct UiState {
@@ -58,6 +64,8 @@ struct UiState {
     balloon: Mutex<Option<(String, String)>>,
     forget_keys: Mutex<Vec<String>>,
     icon_handle: AtomicIsize,
+    service_worker: AtomicBool,
+    wm_taskbar_created: AtomicU32,
 }
 
 static UI: OnceLock<UiState> = OnceLock::new();
@@ -71,6 +79,8 @@ fn ui_state() -> &'static UiState {
         balloon: Mutex::new(None),
         forget_keys: Mutex::new(Vec::new()),
         icon_handle: AtomicIsize::new(0),
+        service_worker: AtomicBool::new(false),
+        wm_taskbar_created: AtomicU32::new(0),
     })
 }
 
@@ -130,13 +140,27 @@ pub fn request_tray_refresh() {
     }
 }
 
+pub fn request_quit() {
+    let hwnd = HWND(ui_state().tray_hwnd.load(Ordering::SeqCst) as *mut _);
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_QUIT_UI, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 /// Run the Win32 message loop for the tray icon, clipboard listener, and QR pairing window.
-pub fn run_ui_loop(host: Arc<Host>) -> Result<(), String> {
+pub fn run_ui_loop(host: Arc<Host>, service_worker: bool) -> Result<(), String> {
     let st = ui_state();
+    st.service_worker.store(service_worker, Ordering::SeqCst);
     *st.host.lock().unwrap() = Some(host.clone());
     host.set_status_callback(Arc::new(request_tray_refresh));
 
     unsafe {
+        let tb_msg = to_wide("TaskbarCreated");
+        st.wm_taskbar_created
+            .store(RegisterWindowMessageW(PCWSTR(tb_msg.as_ptr())), Ordering::SeqCst);
+
         let hinst: HINSTANCE = GetModuleHandleW(None)
             .map_err(|e| format!("GetModuleHandleW: {e}"))?
             .into();
@@ -339,10 +363,17 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let status = host.status();
     let Ok(menu) = CreatePopupMenu() else { return };
 
+    let is_svc_worker = ui_state().service_worker.load(Ordering::Relaxed);
+    let svc_installed = is_svc_worker || service::is_service_installed();
     let header = if status.paused {
         format!("Sill Host — {} (Paused)", status.host_name)
     } else if status.connected_names.is_empty() {
-        format!("Sill Host — {} (Port {})", status.host_name, status.port)
+        format!(
+            "Sill Host — {} (Port {}){}",
+            status.host_name,
+            status.port,
+            if is_svc_worker { " • Service" } else { "" }
+        )
     } else {
         format!("Connected: {}", status.connected_names.join(", "))
     };
@@ -383,12 +414,20 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let w_rel = to_wide("Release Stuck Keys");
     let _ = AppendMenuW(menu, MF_STRING, CMD_RELEASE, PCWSTR(w_rel.as_ptr()));
 
-    let auto_flags = MF_STRING | if is_autostart_enabled() { MF_CHECKED } else { MF_UNCHECKED };
-    let w_auto = to_wide("Start at Login");
-    let _ = AppendMenuW(menu, auto_flags, CMD_AUTOSTART, PCWSTR(w_auto.as_ptr()));
+    if svc_installed {
+        let w_un = to_wide("Uninstall System Service…");
+        let _ = AppendMenuW(menu, MF_STRING, CMD_UNINSTALL_SERVICE, PCWSTR(w_un.as_ptr()));
+    } else {
+        let w_inst = to_wide("Enable Lock Screen Unlock (Install Service)…");
+        let _ = AppendMenuW(menu, MF_STRING, CMD_INSTALL_SERVICE, PCWSTR(w_inst.as_ptr()));
+
+        let auto_flags = MF_STRING | if is_autostart_enabled() { MF_CHECKED } else { MF_UNCHECKED };
+        let w_auto = to_wide("Start at Login");
+        let _ = AppendMenuW(menu, auto_flags, CMD_AUTOSTART, PCWSTR(w_auto.as_ptr()));
+    }
 
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let w_quit = to_wide("Quit Sill Host");
+    let w_quit = to_wide(if is_svc_worker { "Stop Sill Host Service" } else { "Quit Sill Host" });
     let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, PCWSTR(w_quit.as_ptr()));
 
     let mut pt = POINT::default();
@@ -448,6 +487,14 @@ unsafe fn hide_qr_window() {
 }
 
 unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let tb_msg = ui_state().wm_taskbar_created.load(Ordering::Relaxed);
+    if tb_msg != 0 && msg == tb_msg {
+        if let Some(host) = ui_state().host.lock().unwrap().clone() {
+            let icon = HICON(ui_state().icon_handle.load(Ordering::Relaxed) as *mut _);
+            add_tray_icon(hwnd, icon, &tooltip_text(&host));
+        }
+        return LRESULT(0);
+    }
     match msg {
         WM_TRAY => {
             let ev = (lparam.0 & 0xFFFF) as u32;
@@ -464,9 +511,42 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     CMD_PAUSE => host.toggle_pause(),
                     CMD_RELEASE => host.release_everything(),
                     CMD_AUTOSTART => toggle_autostart(),
+                    CMD_INSTALL_SERVICE => {
+                        let args = format!(
+                            "--install-service --data-dir \"{}\" --downloads-dir \"{}\"",
+                            identity::data_dir().display(),
+                            files::downloads_dir().display()
+                        );
+                        match service::elevate_self(&args) {
+                            Ok(()) => {
+                                hide_qr_window();
+                                PostQuitMessage(0);
+                            }
+                            Err(e) => {
+                                log::warn!("service install cancelled or failed: {e}");
+                            }
+                        }
+                    }
+                    CMD_UNINSTALL_SERVICE => {
+                        if ui_state().service_worker.load(Ordering::Relaxed) {
+                            std::thread::spawn(|| {
+                                if let Err(e) = service::uninstall_service() {
+                                    log::error!("uninstall service: {e}");
+                                }
+                            });
+                        } else if let Err(e) = service::elevate_self("--uninstall-service") {
+                            log::warn!("service uninstall cancelled or failed: {e}");
+                        }
+                    }
                     CMD_QUIT => {
                         hide_qr_window();
-                        PostQuitMessage(0);
+                        if ui_state().service_worker.load(Ordering::Relaxed) {
+                            std::thread::spawn(|| {
+                                let _ = service::stop_service();
+                            });
+                        } else {
+                            PostQuitMessage(0);
+                        }
                     }
                     c if c >= CMD_FORGET_BASE => {
                         let idx = c - CMD_FORGET_BASE;
@@ -510,6 +590,11 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             if let Some(host) = ui_state().host.lock().unwrap().clone() {
                 host.monitors_changed();
             }
+            LRESULT(0)
+        }
+        WM_QUIT_UI => {
+            hide_qr_window();
+            PostQuitMessage(0);
             LRESULT(0)
         }
         WM_DESTROY => {

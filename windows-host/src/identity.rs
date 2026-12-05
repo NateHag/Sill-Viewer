@@ -10,7 +10,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+
+static DATA_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_data_dir(dir: PathBuf) {
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = DATA_DIR_OVERRIDE.set(dir);
+}
 
 const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -21,6 +28,10 @@ const P256_SPKI_PREFIX: [u8; 26] = [
 ];
 
 pub fn data_dir() -> PathBuf {
+    if let Some(d) = DATA_DIR_OVERRIDE.get() {
+        let _ = std::fs::create_dir_all(d);
+        return d.clone();
+    }
     let base = dirs::data_local_dir()
         .or_else(dirs::config_dir)
         .unwrap_or_else(|| PathBuf::from("."));

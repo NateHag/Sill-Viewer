@@ -1212,6 +1212,14 @@ fn run_pipeline(
 ) -> Result<(), String> {
     let _guard = ComMfGuard::init()?;
 
+    // Attach this windowless capture thread to the current active input desktop (Default or Winlogon
+    // lock screen / UAC). Succeeds on Winlogon when running via the LocalSystem Windows Service.
+    if !spec.test_source {
+        if let Err(e) = crate::service::attach_input_desktop() {
+            log::debug!("attach_input_desktop before capture: {e}");
+        }
+    }
+
     let (adapter, output, luid) = find_dxgi_output(&spec.monitor.device_name)?;
     let vendor_id = unsafe { adapter.GetDesc1().map(|d| d.VendorId).unwrap_or(0) };
     let (device, ctx) = unsafe {
@@ -1363,13 +1371,22 @@ fn run_pipeline(
                 // Screen is still.
             }
             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                log::warn!("DXGI Desktop Duplication access lost (UAC/lock/mode change); reinitializing");
+                log::info!("DXGI Desktop Duplication access lost (lock screen / UAC / mode change); switching desktop and reinitializing");
                 drop(dup);
-                std::thread::sleep(Duration::from_millis(250));
+                std::thread::sleep(Duration::from_millis(150));
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                match unsafe { output1.DuplicateOutput(&device) } {
+                if let Err(de) = crate::service::attach_input_desktop() {
+                    log::debug!("attach_input_desktop after access lost: {de}");
+                }
+                // Re-query DXGI output on the newly attached desktop; if DuplicateOutput still fails,
+                // return Err so the host restarts the full D3D11 capture context cleanly.
+                let fresh_out = find_dxgi_output(&spec.monitor.device_name)
+                    .ok()
+                    .and_then(|(_, o, _)| o.cast::<IDXGIOutput1>().ok());
+                let target_out = fresh_out.as_ref().unwrap_or(&output1);
+                match unsafe { target_out.DuplicateOutput(&device) } {
                     Ok(new_dup) => {
                         dup = new_dup;
                         keyframe.store(true, Ordering::SeqCst);

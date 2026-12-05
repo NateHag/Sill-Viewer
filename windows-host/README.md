@@ -51,6 +51,24 @@ Useful CLI flags:
 > **Windows Firewall:** On first launch, allow `sill-host.exe` on your Private network when
 > Windows Defender Firewall prompts so iPhone/iPad/Mac/Linux devices on your LAN can connect.
 
+## Lock Screen & UAC Unlock (System Service)
+
+By default, Windows isolates the **Lock Screen (`Winlogon`)** and **UAC prompts** on a separate
+secure desktop that normal user apps cannot capture or type into.
+
+To unlock Windows from your phone/iPad/Mac and control elevated apps:
+
+1. Click the Sill Host tray icon → **Enable Lock Screen Unlock (Install Service)…** (accept the UAC prompt), **or**
+2. Run once in an Administrator PowerShell:
+   ```powershell
+   .\target\release\sill-host.exe --install-service
+   ```
+
+The `SillHost` Windows Service runs at boot (even before login), keeps your existing pairings and
+Downloads folder, and automatically switches between `Default` and `Winlogon` desktops so you can
+dismiss the lock screen and enter your PIN or password remotely. To remove it, choose **Uninstall
+System Service…** in the tray menu or run `sill-host.exe --uninstall-service` as Administrator.
+
 ## Data files
 
 Keys, paired devices, and settings are stored in `%LOCALAPPDATA%\sill-host\`:
