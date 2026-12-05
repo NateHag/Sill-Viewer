@@ -4,14 +4,14 @@
 
 Sill today: **a Mac** shows its screen on **an iPhone or iPad**.
 
-In short: **Linux can now share its screen, and Windows, Mac and Linux PCs can now view.**
+In short: **Windows and Linux can now share their screens, and Windows, Mac and Linux PCs can now view.**
 
 This project adds:
 
 | | Before | With this project |
 |---|---|---|
 | **Linux computers** | Not supported | **Show a Linux desktop on your iPhone or iPad**, in the normal Sill app from the App Store. No app change needed. |
-| **Windows PCs** | Not supported | **Show a Mac or Linux screen on a Windows PC**, with your own mouse and keyboard. |
+| **Windows PCs** | Not supported | **Share a Windows desktop** (`windows-host/`) with Sill on iPhone, iPad, Mac, Linux, or Windows — and **view** any Mac, Linux, or Windows host (`viewer/`). |
 | **Macs** | Only share their screen | **Also show another Mac or Linux screen**, in a window. |
 | **Linux viewer** | Not supported | **Show a Mac or Linux screen on a Linux PC.** |
 
@@ -35,7 +35,8 @@ windows on an iPhone or iPad:
 | Folder | What it is |
 |---|---|
 | [`linux-host/`](linux-host/) | **sill-linux**: a Sill host for Linux (GNOME on Wayland). Your Linux desktop shows up in the Sill app from the App Store, as a Mac does. Tray icon, pairing, NVENC/VA-API HEVC, virtual screens sized to the device. |
-| [`viewer/`](viewer/) | **Sill Viewer**: a desktop app for Windows, Mac and Linux that connects to any Sill host (a Mac with Sill, or Linux with sill-linux), with your own mouse and keyboard. Tray icon, hardware decoding. |
+| [`windows-host/`](windows-host/) | **sill-host**: a native single-`.exe` Sill host for Windows. DXGI Desktop Duplication + D3D11 + Media Foundation hardware HEVC (NVENC/AMF/QSV), tray icon, QR pairing, clipboard & files both ways. |
+| [`viewer/`](viewer/) | **Sill Viewer**: a desktop app for Windows, Mac and Linux that connects to any Sill host (Mac, Linux, or Windows), with your own mouse and keyboard. Tray icon, hardware decoding. |
 
 Both speak Sill's own wire format and pairing: TLS 1.3 with both keys pinned, the 12-digit code or
 the QR link, Bonjour (`_sill._tcp`).
