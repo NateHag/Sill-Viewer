@@ -5,7 +5,9 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{LUID, RECT};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayDevicesW, EnumDisplaySettingsW, DEVMODEW, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
+    ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsW, CDS_FULLSCREEN, CDS_TYPE,
+    DEVMODEW, DISPLAY_DEVICEW, DISP_CHANGE_SUCCESSFUL, DM_BITSPERPEL, DM_DISPLAYFREQUENCY,
+    DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
@@ -212,4 +214,119 @@ pub fn find_dxgi_output(device_name: &str) -> Result<(IDXGIAdapter1, IDXGIOutput
         }
     }
     Err(format!("monitor {device_name} not found"))
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Read the current `DEVMODEW` of `device_name` (e.g. `\\.\DISPLAY2`) so it can be restored later.
+pub fn current_mode(device_name: &str) -> Option<DEVMODEW> {
+    let w_dev = to_wide(device_name);
+    let mut dm = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    unsafe {
+        if EnumDisplaySettingsW(PCWSTR(w_dev.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() {
+            Some(dm)
+        } else {
+            None
+        }
+    }
+}
+
+/// Apply a display mode to `device_name`. `temporary = true` uses `CDS_FULLSCREEN` so Windows
+/// automatically reverts the mode if the host exits unexpectedly without modifying the registry.
+pub fn apply_mode(device_name: &str, mode: &DEVMODEW, temporary: bool) -> Result<(), String> {
+    let w_dev = to_wide(device_name);
+    let mut dm = *mode;
+    dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+    let flags = if temporary { CDS_FULLSCREEN } else { CDS_TYPE(0) };
+    let res = unsafe {
+        ChangeDisplaySettingsExW(PCWSTR(w_dev.as_ptr()), Some(&dm), None, flags, None)
+    };
+    if res == DISP_CHANGE_SUCCESSFUL {
+        Ok(())
+    } else {
+        Err(format!("ChangeDisplaySettingsExW({device_name}) failed: {:?}", res))
+    }
+}
+
+/// Switch `device_name` to the supported 32-bit mode that best matches `(target_w, target_h)`
+/// (with an optional secondary preference `(alt_w, alt_h)`, e.g. logical Retina points).
+/// Returns `Ok(Some((w, h, hz)))` if changed, or `Ok(None)` if already at the best mode.
+pub fn fit_mode(
+    device_name: &str,
+    target_w: u32,
+    target_h: u32,
+    alt: Option<(u32, u32)>,
+) -> Result<Option<(u32, u32, u32)>, String> {
+    let w_dev = to_wide(device_name);
+    let cur = current_mode(device_name);
+    let target_aspect = target_w as f64 / target_h.max(1) as f64;
+    let target_area = (target_w as f64 * target_h as f64).max(1.0);
+
+    let mut best: Option<(f64, u32, DEVMODEW)> = None;
+    let mut idx = 0u32;
+    loop {
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            EnumDisplaySettingsW(
+                PCWSTR(w_dev.as_ptr()),
+                windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(idx),
+                &mut dm,
+            )
+            .as_bool()
+        };
+        if !ok {
+            break;
+        }
+        idx += 1;
+        if dm.dmBitsPerPel != 32 || dm.dmPelsWidth < 640 || dm.dmPelsHeight < 480 {
+            continue;
+        }
+        let w = dm.dmPelsWidth;
+        let h = dm.dmPelsHeight;
+        let hz = dm.dmDisplayFrequency;
+
+        let score = if w == target_w && h == target_h {
+            0.0
+        } else if alt == Some((w, h)) {
+            0.05
+        } else {
+            let aspect = w as f64 / h as f64;
+            let aspect_diff = (aspect - target_aspect).abs();
+            let area = (w as f64 * h as f64).max(1.0);
+            let area_diff = (area / target_area).ln().abs();
+            // Strongly prefer matching aspect ratio (e.g. 16:10 MacBook -> 2560x1600 over 21:9 3840x1600)
+            // and crisp high resolution over tiny modes.
+            0.1 + aspect_diff * 5.0 + area_diff * 0.65
+        };
+
+        let better = match &best {
+            None => true,
+            Some((bs, bhz, _)) => {
+                score + 1e-6 < *bs || ((score - *bs).abs() <= 1e-6 && hz > *bhz)
+            }
+        };
+        if better {
+            best = Some((score, hz, dm));
+        }
+    }
+
+    let Some((_, _, chosen)) = best else {
+        return Ok(None);
+    };
+    if let Some(c) = cur {
+        if c.dmPelsWidth == chosen.dmPelsWidth && c.dmPelsHeight == chosen.dmPelsHeight {
+            return Ok(None);
+        }
+    }
+    apply_mode(device_name, &chosen, true)?;
+    Ok(Some((chosen.dmPelsWidth, chosen.dmPelsHeight, chosen.dmDisplayFrequency)))
 }

@@ -23,7 +23,7 @@ if ! command -v brew >/dev/null; then
     echo "Homebrew is needed first: https://brew.sh"
     exit 1
 fi
-for f in ffmpeg pkg-config dylibbundler; do
+for f in ffmpeg@7 pkg-config dylibbundler; do
     brew list "$f" >/dev/null 2>&1 || brew install "$f"
 done
 if ! command -v cargo >/dev/null; then
@@ -31,7 +31,7 @@ if ! command -v cargo >/dev/null; then
     source "$HOME/.cargo/env"
 fi
 
-export PKG_CONFIG_PATH="$(brew --prefix ffmpeg)/lib/pkgconfig:$PKG_CONFIG_PATH"
+export PKG_CONFIG_PATH="$(brew --prefix ffmpeg@7)/lib/pkgconfig:$PKG_CONFIG_PATH"
 cargo build --release
 
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)

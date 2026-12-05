@@ -1,7 +1,7 @@
 //! Host coordinator: sessions, active display/source, video pipeline, input, clipboard, files, settings.
 
 use crate::clipboard;
-use crate::display::{enumerate_monitors, MonitorInfo};
+use crate::display::{apply_mode, current_mode, enumerate_monitors, fit_mode, MonitorInfo};
 use crate::files;
 use crate::identity::{Devices, Identity};
 use crate::input::{CommandKey, InputController};
@@ -49,6 +49,8 @@ struct Inner {
     rate_mark: (u64, Instant),
     clip_last: Option<String>,
     advertiser: Option<Advertiser>,
+    fit_saved: Option<(String, windows::Win32::Graphics::Gdi::DEVMODEW)>,
+    fit_target: Option<(String, u32, u32)>,
 }
 
 pub struct Host {
@@ -126,6 +128,8 @@ impl Host {
                 rate_mark: (0, now),
                 clip_last: None,
                 advertiser: Some(advertiser),
+                fit_saved: None,
+                fit_target: None,
             }),
             input: Mutex::new(InputController::new(cfg.command_key)),
             file_id: AtomicU32::new(1),
@@ -276,8 +280,130 @@ impl Host {
         }
         std::thread::sleep(Duration::from_millis(120));
         self.stop_stream();
+        self.release_fit_mode();
         if let Some(mut adv) = self.inner.lock().unwrap().advertiser.take() {
             adv.stop();
+        }
+    }
+
+    fn release_fit_mode(&self) {
+        let saved = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.fit_target = None;
+            inner.fit_saved.take()
+        };
+        if let Some((dev, orig)) = saved {
+            match apply_mode(&dev, &orig, false) {
+                Ok(()) => {
+                    log::info!(
+                        "fit screen off: restored {dev} to {}x{} @ {} Hz",
+                        orig.dmPelsWidth,
+                        orig.dmPelsHeight,
+                        orig.dmDisplayFrequency
+                    );
+                    let mons = enumerate_monitors();
+                    self.inner.lock().unwrap().monitors = mons;
+                    self.broadcast_window_list();
+                }
+                Err(e) => log::warn!("could not restore display mode for {dev}: {e}"),
+            }
+        }
+    }
+
+    fn apply_fit_mode_if_needed(&self) {
+        let req = {
+            let inner = self.inner.lock().unwrap();
+            let active_desktop = inner.active.get("desktop").is_some();
+            if self.test_source
+                || inner.settings.paused
+                || !inner.settings.virtual_display
+                || !active_desktop
+                || inner.sessions.is_empty()
+            {
+                None
+            } else {
+                let mon = inner
+                    .monitors
+                    .iter()
+                    .find(|m| m.primary)
+                    .or_else(|| inner.monitors.first())
+                    .map(|m| m.device_name.clone());
+                let vp = inner
+                    .sessions
+                    .iter()
+                    .rev()
+                    .find_map(|s| s.viewport.lock().unwrap().clone());
+                match (mon, vp) {
+                    (Some(dev), Some(vp)) => {
+                        let pw = vp["pixelWidth"].as_f64();
+                        let ph = vp["pixelHeight"].as_f64();
+                        let lw = vp["width"].as_f64();
+                        let lh = vp["height"].as_f64();
+                        let ppp = vp["pixelsPerPoint"].as_f64().unwrap_or(1.0).clamp(1.0, 4.0);
+                        let (tw, th, alt) = match (pw, ph) {
+                            (Some(w), Some(h)) if (320.0..=8192.0).contains(&w) && (240.0..=8192.0).contains(&h) => {
+                                let a = match (lw, lh) {
+                                    (Some(a_w), Some(a_h)) if a_w >= 640.0 && a_h >= 480.0 => {
+                                        Some((a_w.round() as u32, a_h.round() as u32))
+                                    }
+                                    _ => None,
+                                };
+                                (w.round() as u32, h.round() as u32, a)
+                            }
+                            _ => match (lw, lh) {
+                                (Some(w), Some(h)) if w >= 320.0 && h >= 240.0 => {
+                                    let scaled = ((w * ppp).round() as u32, (h * ppp).round() as u32);
+                                    let logical = (w.round() as u32, h.round() as u32);
+                                    (scaled.0, scaled.1, Some(logical))
+                                }
+                                _ => return,
+                            },
+                        };
+                        let target = (dev.clone(), tw, th);
+                        if inner.fit_target.as_ref() == Some(&target) {
+                            return;
+                        }
+                        Some((dev, tw, th, alt, inner.fit_saved.is_none()))
+                    }
+                    _ => return,
+                }
+            }
+        };
+
+        let Some((dev, tw, th, alt, need_save)) = req else {
+            let idle_done = {
+                let inner = self.inner.lock().unwrap();
+                inner.sessions.is_empty()
+                    && inner.idle_since.map(|t| t.elapsed() > Duration::from_secs(10)).unwrap_or(true)
+            };
+            let want_off = {
+                let inner = self.inner.lock().unwrap();
+                !inner.settings.virtual_display || inner.settings.paused || inner.active.get("none").is_some()
+            };
+            if want_off || idle_done {
+                self.release_fit_mode();
+            }
+            return;
+        };
+
+        if need_save {
+            if let Some(orig) = current_mode(&dev) {
+                self.inner.lock().unwrap().fit_saved = Some((dev.clone(), orig));
+            }
+        }
+        self.inner.lock().unwrap().fit_target = Some((dev.clone(), tw, th));
+
+        match fit_mode(&dev, tw, th, alt) {
+            Ok(Some((gw, gh, ghz))) => {
+                log::info!("resolution match: switched {dev} for {tw}x{th} -> {gw}x{gh} @ {ghz} Hz");
+                let mons = enumerate_monitors();
+                self.inner.lock().unwrap().monitors = mons;
+                self.broadcast_window_list();
+            }
+            Ok(None) => {
+                log::info!("resolution match: {dev} is already at closest mode for {tw}x{th}");
+            }
+            Err(e) => log::warn!("resolution match failed on {dev}: {e}"),
         }
     }
 
@@ -335,11 +461,11 @@ impl Host {
                 "bitrate": s.bitrate,
                 "captureScale": s.capture_scale,
                 "prioritizeSpeed": s.prioritize_speed,
-                "virtualDisplay": false,
+                "virtualDisplay": s.virtual_display,
             },
             "persistent": true,
-            "virtualDisplayAvailable": false,
-            "pixelMatch": false,
+            "virtualDisplayAvailable": !self.test_source,
+            "pixelMatch": !self.test_source,
             "softwareEncoder": sw,
         });
         if let (Some(r), Some(_)) = (&inner.running, &inner.pipeline) {
@@ -350,7 +476,7 @@ impl Host {
                 "height": h,
                 "fps": r.fps,
                 "mbps": mbps,
-                "onVirtualDisplay": false,
+                "onVirtualDisplay": inner.fit_saved.is_some(),
             });
         }
         if let Some(tok) = answering {
@@ -456,6 +582,7 @@ impl Host {
     }
 
     fn apply_stream(self: &Arc<Self>) {
+        self.apply_fit_mode_if_needed();
         let (spec, already_ok) = {
             let inner = self.inner.lock().unwrap();
             if inner.retry_after.is_some_and(|t| Instant::now() < t) {
@@ -661,6 +788,9 @@ impl Host {
             }
             if let Some(ps) = ch["prioritizeSpeed"].as_bool() {
                 inner.settings.prioritize_speed = ps;
+            }
+            if let Some(vd) = ch["virtualDisplay"].as_bool() {
+                inner.settings.virtual_display = vd;
             }
             inner.settings.save();
             log::info!("settings updated: {:?}", inner.settings);

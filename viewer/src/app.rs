@@ -25,9 +25,9 @@ static ZOOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0)
 const BAR_REVEAL: Duration = Duration::from_millis(300);
 /// The pointer left the window this close to the top (points): it went out through the top edge.
 const TOP_EXIT: f32 = 24.0;
-/// Room for what the same edge brings down on a Mac in full screen: the menu bar (37 pt on a
-/// MacBook with a notch) and, under it, the window's title bar (28 pt).
-const MAC_MENU_BAR: f32 = 68.0;
+/// Fallback top offset on macOS full screen if the sliding title bar window isn't visible yet.
+#[cfg(not(target_os = "macos"))]
+const MAC_MENU_BAR: f32 = 0.0;
 const ZOOMS: [(u32, &str); 6] = [(0, "Fit"), (100, "100%"), (125, "125%"), (150, "150%"), (175, "175%"), (200, "200%")];
 
 fn zoom() -> u32 {
@@ -126,6 +126,8 @@ pub struct App {
     wol_edit: Option<(String, String, String)>,
     /// Short Wake-on-LAN feedback banner on the Home screen: (message, is_error, timestamp).
     wol_notice: Option<(String, bool, Instant)>,
+    /// macOS: close was clicked while in full screen; exit full screen first, then minimize.
+    pending_minimize: Option<Instant>,
 }
 
 impl App {
@@ -162,6 +164,7 @@ impl App {
             forget_confirm: None,
             wol_edit: None,
             wol_notice: None,
+            pending_minimize: None,
         }
     }
 
@@ -395,13 +398,15 @@ impl App {
                 Task::Connected(r, target) => match r {
                     Ok(live) => {
                         if let Some(saved) = &target.saved {
-                            let need_mac = if let Some(h) = self.hosts.iter_mut().find(|h| h.mac_id == saved.mac_id) {
+                            let (changed, need_mac) = if let Some(h) = self.hosts.iter_mut().find(|h| h.mac_id == saved.mac_id) {
                                 h.last_address = Some(target.addr.clone());
-                                identity::save_hosts(&self.hosts);
-                                h.wol_mac.is_none()
+                                (true, h.wol_mac.is_none())
                             } else {
-                                false
+                                (false, false)
                             };
+                            if changed {
+                                identity::save_hosts(&self.hosts);
+                            }
                             if need_mac {
                                 let (mac_id, peer, tx, wake) = (
                                     saved.mac_id.clone(),
@@ -435,14 +440,16 @@ impl App {
     }
 
     fn save_wol_mac(&mut self, mac_id: &str, wol_mac: &str, overwrite: bool) {
+        let mut saved_name = None;
         if let Some(h) = self.hosts.iter_mut().find(|h| h.mac_id == mac_id) {
-            if overwrite || h.wol_mac.is_none() {
-                if h.wol_mac.as_deref() != Some(wol_mac) {
-                    h.wol_mac = Some(wol_mac.to_string());
-                    identity::save_hosts(&self.hosts);
-                    log::info!("saved Wake-on-LAN MAC {wol_mac} for {}", h.name);
-                }
+            if (overwrite || h.wol_mac.is_none()) && h.wol_mac.as_deref() != Some(wol_mac) {
+                h.wol_mac = Some(wol_mac.to_string());
+                saved_name = Some(h.name.clone());
             }
+        }
+        if let Some(name) = saved_name {
+            identity::save_hosts(&self.hosts);
+            log::info!("saved Wake-on-LAN MAC {wol_mac} for {name}");
         }
     }
 
@@ -625,13 +632,43 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_tasks();
+        // Complete a deferred macOS minimize once the window finishes leaving full screen.
+        if let Some(since) = self.pending_minimize {
+            let os_fs = ctx.input(|i| i.viewport().fullscreen);
+            if os_fs == Some(false) {
+                self.pending_minimize = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            } else if since.elapsed() > Duration::from_secs(2) {
+                self.pending_minimize = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
         // With a tray icon, closing the window hides it; Quit is in the tray's menu.
         if self.tray.is_some() && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if cfg!(target_os = "macos") {
-                // On a Mac, minimize: a click on the Dock icon brings a minimized window back,
-                // but not a hidden one.
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                let in_fs = ctx.input(|i| i.viewport().fullscreen) == Some(true)
+                    || matches!(&self.screen, Screen::Stream(live, _) if live.fullscreen);
+                if in_fs {
+                    // macOS ignores miniaturize while a window is in native full screen: exit
+                    // full screen first (also releasing Match this screen), then minimize.
+                    if let Screen::Stream(live, _) = &mut self.screen {
+                        if live.match_screen {
+                            toggle_match(ctx, live);
+                        } else {
+                            live.fullscreen = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                        }
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                    }
+                    self.pending_minimize = Some(Instant::now());
+                } else {
+                    // On a Mac, minimize: a click on the Dock icon brings a minimized window back,
+                    // but not a hidden one.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
@@ -915,8 +952,11 @@ fn stream(ctx: &egui::Context, live: &mut Live, target: &Target) -> Option<Strin
     // picture, as in the Mac's Screen Sharing; it goes away when the pointer leaves it. Over the
     // picture, not above it: a smaller picture would resize a host's virtual screen.
     if live.fullscreen && fullscreen_bar_wanted(ctx, live) {
-        // On a Mac the same edge slides down the menu bar and the title bar, which would cover it.
-        let top = if cfg!(target_os = "macos") { MAC_MENU_BAR } else { 0.0 };
+        // On a Mac the same edge slides down the menu bar and the title bar: sit flush below them.
+        #[cfg(target_os = "macos")]
+        let top = crate::macos::fullscreen_bar_top();
+        #[cfg(not(target_os = "macos"))]
+        let top = MAC_MENU_BAR;
         let width = ctx.screen_rect().width();
         let r = egui::Area::new(egui::Id::new("fullscreen-bar"))
             .order(egui::Order::Foreground)
