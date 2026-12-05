@@ -177,6 +177,7 @@ fn headless(a: &[String], id: identity::Identity) -> i32 {
                 session::Event::HostSettings(v) => println!("  settings: {}", v["settings"]),
                 session::Event::Rtt(ms) => rtt = ms,
                 session::Event::Note(t) => println!("  note: {t}"),
+                session::Event::CursorShape(_) => {}
                 session::Event::Goodbye(v) => println!("  goodbye: {v}"),
                 session::Event::Ended(why) => {
                     println!("ENDED: {why}");
