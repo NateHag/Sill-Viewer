@@ -52,6 +52,15 @@ enum Task {
     Paired(Result<SavedHost, String>),
     Connected(Result<Box<Live>, String>, Target),
     LearnedMac(String, String),
+    WakeProbe(String, bool),
+}
+
+struct WakeWatch {
+    host: SavedHost,
+    started: Instant,
+    last_probe: Instant,
+    probing: bool,
+    resent_count: u8,
 }
 
 struct Live {
@@ -77,6 +86,11 @@ struct Live {
     pan: (f32, f32),
     /// The host takes and sends files (sill-linux says so in its window list; Sill on a Mac does not).
     files_ok: bool,
+    /// The host supports system audio streaming ("audio": 1 in WINDOW_LIST).
+    audio_ok: bool,
+    audio_on: bool,
+    /// Latest decoded remote cursor shape (texture, hot_x, hot_y, width_pt, height_pt).
+    remote_cursor: Option<(egui::TextureHandle, f32, f32, f32, f32)>,
     settings: Option<Value>,
     rtt: f64,
     sent_viewport: (f32, f32, u32, u32, u32, u32),
@@ -126,6 +140,8 @@ pub struct App {
     wol_edit: Option<(String, String, String)>,
     /// Short Wake-on-LAN feedback banner on the Home screen: (message, is_error, timestamp).
     wol_notice: Option<(String, bool, Instant)>,
+    /// Auto-connect watcher started after clicking Wake on LAN for an offline host.
+    waking: Option<WakeWatch>,
     /// macOS: close was clicked while in full screen; exit full screen first, then minimize.
     pending_minimize: Option<Instant>,
 }
@@ -164,6 +180,7 @@ impl App {
             forget_confirm: None,
             wol_edit: None,
             wol_notice: None,
+            waking: None,
             pending_minimize: None,
         }
     }
@@ -323,6 +340,7 @@ impl App {
                 decode::spawn(v_rx, shared.clone(), wake.clone());
                 Box::new(Live {
                     session, events: ev_rx, shared, windows: vec![], active: json!({"none": {}}), mac_name: t.name.clone(), machines: vec![], switch_to: None, note: None, auto_pick: None, listed: false, pan: (0.5, 0.5), files_ok: false,
+                    audio_ok: false, audio_on: false, remote_cursor: None,
                     settings: None, rtt: 0.0, sent_viewport: (0.0, 0.0, 0, 0, 0, 0), match_screen: false, sent_mods: Modifiers::NONE,
                     keys_down: vec![], buttons_down: vec![], scroll_open: None, last_pos: (0.5, 0.5), token: 0, fps: 60,
                     cursor_in_video: false, fullscreen: false, os_fullscreen: None,
@@ -435,6 +453,26 @@ impl App {
                 Task::LearnedMac(mac_id, wol_mac) => {
                     self.save_wol_mac(&mac_id, &wol_mac, false);
                 }
+                Task::WakeProbe(mac_id, reachable) => {
+                    if let Some(w) = &mut self.waking {
+                        if w.host.mac_id == mac_id {
+                            w.probing = false;
+                            if reachable {
+                                if let Some(addr) = w.host.last_address.clone() {
+                                    let host = w.host.clone();
+                                    self.waking = None;
+                                    self.wol_notice = None;
+                                    self.connect(Target {
+                                        name: host.name.clone(),
+                                        addr,
+                                        saved: Some(host),
+                                        pairing_required: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -453,12 +491,40 @@ impl App {
         }
     }
 
-    fn wake_button(&mut self, ui: &mut egui::Ui, host: &SavedHost) {
+    fn start_wake(&mut self, host: &SavedHost, mac: &str, auto_connect: bool) {
+        match wol::send_wake(mac, host.last_address.as_deref()) {
+            Ok(canon) => {
+                if auto_connect {
+                    self.waking = Some(WakeWatch {
+                        host: host.clone(),
+                        started: Instant::now(),
+                        last_probe: Instant::now(),
+                        probing: false,
+                        resent_count: 0,
+                    });
+                    self.wol_notice = None;
+                } else {
+                    self.wol_notice = Some((
+                        format!("Sent Wake-on-LAN to {} ({canon}).", host.name),
+                        false,
+                        Instant::now(),
+                    ));
+                }
+            }
+            Err(e) => {
+                self.wol_notice = Some((format!("{}: {e}", host.name), true, Instant::now()));
+            }
+        }
+    }
+
+    fn wake_button(&mut self, ui: &mut egui::Ui, host: &SavedHost, online: bool) {
         let tip = match &host.wol_mac {
+            Some(m) if !online => format!("Send Wake-on-LAN to {m} and connect automatically once awake.\nRight-click to edit MAC address."),
             Some(m) => format!("Send Wake-on-LAN to {m}\nRight-click to edit MAC address."),
             None => "Set this computer's MAC address and send a Wake-on-LAN packet.".into(),
         };
-        let resp = ui.button("Wake on LAN").on_hover_text(tip);
+        let label = if !online { "Wake & Connect" } else { "Wake on LAN" };
+        let resp = ui.button(label).on_hover_text(tip);
         if resp.secondary_clicked() {
             self.wol_edit = Some((
                 host.mac_id.clone(),
@@ -466,23 +532,72 @@ impl App {
                 host.wol_mac.clone().unwrap_or_default(),
             ));
         } else if resp.clicked() {
-            if let Some(mac) = &host.wol_mac {
-                match wol::send_wake(mac, host.last_address.as_deref()) {
-                    Ok(canon) => {
-                        self.wol_notice = Some((
-                            format!("Sent Wake-on-LAN to {} ({canon}).", host.name),
-                            false,
-                            Instant::now(),
-                        ));
-                    }
-                    Err(e) => {
-                        self.wol_notice = Some((format!("{}: {e}", host.name), true, Instant::now()));
-                    }
-                }
+            if let Some(mac) = host.wol_mac.clone() {
+                self.start_wake(host, &mac, !online);
             } else {
                 self.wol_edit = Some((host.mac_id.clone(), host.name.clone(), String::new()));
             }
         }
+    }
+
+    fn poll_waking(&mut self) -> Option<Target> {
+        let Some(w) = &mut self.waking else { return None };
+        let elapsed = w.started.elapsed();
+        if elapsed >= Duration::from_secs(60) {
+            let name = w.host.name.clone();
+            self.waking = None;
+            self.wol_notice = Some((
+                format!("{name} did not come online within 60 s."),
+                true,
+                Instant::now(),
+            ));
+            return None;
+        }
+        // 1. Check Bonjour first: connect immediately the instant _sill._tcp appears.
+        let found = self.browser.found.lock().unwrap().clone();
+        for f in &found {
+            let matched = f.tag.as_deref().is_some_and(|t| w.host.matches_tag(t)) || f.name == w.host.name;
+            if matched {
+                if let Some(addr) = f.address() {
+                    let host = w.host.clone();
+                    self.waking = None;
+                    return Some(Target {
+                        name: f.name.clone(),
+                        addr,
+                        saved: Some(host),
+                        pairing_required: f.pairing_required(),
+                    });
+                }
+            }
+        }
+        // 2. Resend WoL magic packet at 10 s and 25 s in case an earlier UDP broadcast dropped.
+        if (w.resent_count == 0 && elapsed >= Duration::from_secs(10))
+            || (w.resent_count == 1 && elapsed >= Duration::from_secs(25))
+        {
+            w.resent_count += 1;
+            if let Some(mac) = &w.host.wol_mac {
+                let _ = wol::send_wake(mac, w.host.last_address.as_deref());
+            }
+        }
+        // 3. Probe last_address every 3 s over TCP (catches hosts before mDNS refreshes or over Tailscale).
+        if !w.probing && w.last_probe.elapsed() >= Duration::from_secs(3) {
+            if let Some(addr) = w.host.last_address.clone() {
+                w.last_probe = Instant::now();
+                w.probing = true;
+                let (mac_id, tx, wake) = (w.host.mac_id.clone(), self.tasks.0.clone(), self.wake.clone());
+                std::thread::spawn(move || {
+                    use std::net::{TcpStream, ToSocketAddrs};
+                    let ok = addr
+                        .to_socket_addrs()
+                        .ok()
+                        .and_then(|mut it| it.next())
+                        .is_some_and(|sa| TcpStream::connect_timeout(&sa, Duration::from_secs(1)).is_ok());
+                    let _ = tx.send(Task::WakeProbe(mac_id, ok));
+                    wake();
+                });
+            }
+        }
+        None
     }
 
     fn home(&mut self, ui: &mut egui::Ui, status: &str) -> Option<Target> {
@@ -514,7 +629,7 @@ impl App {
                                              pairing_required: f.pairing_required() });
                     }
                     if let Some(s) = &saved {
-                        self.wake_button(ui, s);
+                        self.wake_button(ui, s, true);
                     }
                 });
                 match &saved {
@@ -534,7 +649,7 @@ impl App {
                                                  pairing_required: true });
                         }
                     }
-                    self.wake_button(ui, h);
+                    self.wake_button(ui, h, false);
                 });
                 self.forget_button(ui, &h.mac_id);
                 ui.end_row();
@@ -566,21 +681,10 @@ impl App {
                 match wol::normalize_mac(&mac_input) {
                     Ok(canon) => {
                         self.save_wol_mac(&mac_id, &canon, true);
-                        let last_addr = self.hosts.iter().find(|h| h.mac_id == mac_id)
-                            .and_then(|h| h.last_address.clone());
-                        match wol::send_wake(&canon, last_addr.as_deref()) {
-                            Ok(_) => {
-                                self.wol_notice = Some((
-                                    format!("Saved {canon} and sent Wake-on-LAN to {host_name}."),
-                                    false,
-                                    Instant::now(),
-                                ));
-                                keep = false;
-                            }
-                            Err(e) => {
-                                self.wol_notice = Some((format!("{host_name}: {e}"), true, Instant::now()));
-                                keep = false;
-                            }
+                        let is_online = shown.contains(&mac_id);
+                        if let Some(host) = self.hosts.iter().find(|h| h.mac_id == mac_id).cloned() {
+                            self.start_wake(&host, &canon, !is_online);
+                            keep = false;
                         }
                     }
                     Err(e) => {
@@ -590,6 +694,26 @@ impl App {
             }
             if keep {
                 self.wol_edit = Some((mac_id, host_name, mac_input));
+            }
+        }
+        if let Some((wake_name, left)) = self
+            .waking
+            .as_ref()
+            .map(|w| (w.host.name.clone(), 60u64.saturating_sub(w.started.elapsed().as_secs())))
+        {
+            let mut cancel_wake = false;
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    Color32::LIGHT_GREEN,
+                    format!("Waking {wake_name}… will connect automatically ({left} s)"),
+                );
+                if ui.button("Cancel").clicked() {
+                    cancel_wake = true;
+                }
+            });
+            if cancel_wake {
+                self.waking = None;
             }
         }
         if self.wol_notice.as_ref().is_some_and(|(_, _, t)| t.elapsed() >= Duration::from_secs(12)) {
@@ -686,11 +810,16 @@ impl eframe::App for App {
         let screen = std::mem::replace(&mut self.screen, Screen::Home { status: String::new() });
         self.screen = match screen {
             Screen::Home { status } => {
-                let mut pick = None;
-                egui::CentralPanel::default().show(ctx, |ui| pick = self.home(ui, &status));
-                ctx.request_repaint_after(Duration::from_secs(1));
+                let mut pick = self.poll_waking();
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(t) = self.home(ui, &status) {
+                        pick = Some(t);
+                    }
+                });
+                ctx.request_repaint_after(Duration::from_millis(if self.waking.is_some() { 500 } else { 1000 }));
                 match pick {
                     Some(t) => {
+                        self.waking = None;
                         self.connect(t);
                         std::mem::replace(&mut self.screen, Screen::Home { status: String::new() })
                     }
@@ -803,6 +932,11 @@ fn stream(ctx: &egui::Context, live: &mut Live, target: &Target) -> Option<Strin
             Event::WindowList(v) => {
                 live.windows = v["windows"].as_array().cloned().unwrap_or_default();
                 live.files_ok = v["files"].as_i64().unwrap_or(0) >= 1;
+                let audio_now = v["audio"].as_i64().unwrap_or(0) >= 1;
+                if audio_now && !live.audio_ok {
+                    live.audio_ok = true;
+                    live.audio_on = live.session.set_audio(true);
+                }
                 // The host draws its cursor into the video only when it says so; otherwise this
                 // window's own cursor is the one to see, and it is exactly where the input goes.
                 live.cursor_in_video = v["cursorInVideo"] == true;
@@ -818,6 +952,11 @@ fn stream(ctx: &egui::Context, live: &mut Live, target: &Target) -> Option<Strin
             }
             Event::HostSettings(v) => live.settings = Some(v),
             Event::Note(t) => live.note = Some((t, Instant::now())),
+            Event::CursorShape(cs) => {
+                let img = egui::ColorImage::from_rgba_unmultiplied([cs.img_w, cs.img_h], &cs.rgba);
+                let tex = ctx.load_texture("remote-cursor", img, egui::TextureOptions::LINEAR);
+                live.remote_cursor = Some((tex, cs.hot_x, cs.hot_y, cs.width_pt, cs.height_pt));
+            }
             Event::Rtt(ms) => live.rtt = if live.rtt == 0.0 { ms } else { live.rtt * 0.8 + ms * 0.2 },
             Event::Goodbye(v) => {
                 return Some(v["message"].as_str().map(String::from)
@@ -945,6 +1084,23 @@ fn stream(ctx: &egui::Context, live: &mut Live, target: &Target) -> Option<Strin
             live.session.viewport(vp.0 as f64, vp.1 as f64, vp.2, pixels, ppp_now);
         }
         handle_input(ctx, live, rect, resp.hovered() || resp.dragged(), &mut leave);
+        // Render the host's live cursor shape (Mac & Windows hosts) when the pointer is over the video.
+        if !live.cursor_in_video
+            && (resp.hovered() || resp.dragged())
+            && !(live.fullscreen && live.bar_shown)
+            && !ctx.memory(|m| m.any_popup_open())
+        {
+            if let (Some((ref tex, hx, hy, cw, ch)), Some(pos)) =
+                (&live.remote_cursor, ctx.input(|i| i.pointer.hover_pos()))
+            {
+                if shown.contains(pos) {
+                    ctx.set_cursor_icon(egui::CursorIcon::None);
+                    let cr = Rect::from_min_size(Pos2::new(pos.x - *hx, pos.y - *hy), Vec2::new(*cw, *ch));
+                    ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("remote-cursor")))
+                        .image(tex.id(), cr, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                }
+            }
+        }
         resp.id
     }).inner;
 
@@ -1070,6 +1226,15 @@ fn bar(ctx: &egui::Context, ui: &mut egui::Ui, live: &mut Live, leave: &mut Opti
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("Disconnect").clicked() {
                 *leave = Some(String::new());
+            }
+            if live.audio_ok
+                && ui
+                    .selectable_label(live.audio_on, if live.audio_on { "Audio" } else { "Muted" })
+                    .on_hover_text("Toggle remote system audio")
+                    .clicked()
+            {
+                let want = !live.audio_on;
+                live.audio_on = live.session.set_audio(want);
             }
             if live.files_ok && ui.button("Get copied files")
                 .on_hover_text(format!("Copy files on {} (Ctrl+C in Files), then click here: they come to your \

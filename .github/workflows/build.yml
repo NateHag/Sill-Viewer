@@ -57,7 +57,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
-            libavdevice-dev libavfilter-dev clang libclang-dev pkg-config
+            libavdevice-dev libavfilter-dev libasound2-dev clang libclang-dev pkg-config
       - name: Build
         working-directory: viewer
         run: |

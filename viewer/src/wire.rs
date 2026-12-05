@@ -35,6 +35,9 @@ pub const FILE_REQUEST: u8 = 204;
 pub const FILE_STATUS: u8 = 205;
 pub const FILE_CANCEL: u8 = 206;
 pub const FILE_CHUNK: usize = 128 * 1024;
+/// System audio streaming (Sill Desktop extension).
+pub const AUDIO_DATA: u8 = 207;
+pub const AUDIO_CONTROL: u8 = 208;
 
 pub const MAX_FRAME_PAYLOAD: usize = 32 << 20;
 pub const MAX_OTHER_PAYLOAD: usize = 4 << 20;
@@ -164,4 +167,74 @@ pub fn to_annexb(params: Option<&[Vec<u8>]>, au: &[u8], nal_len: usize, out: &mu
         out.extend_from_slice(&au[i..i + n]);
         i += n;
     }
+}
+
+/// Decoded Sill CURSOR_SHAPE (kind 14) image: hotspot & logical size in points, plus RGBA pixels.
+pub struct CursorShape {
+    pub hot_x: f32,
+    pub hot_y: f32,
+    pub width_pt: f32,
+    pub height_pt: f32,
+    pub img_w: usize,
+    pub img_h: usize,
+    pub rgba: Vec<u8>,
+}
+
+pub fn parse_cursor_shape(p: &[u8]) -> Option<CursorShape> {
+    if p.len() < 24 {
+        return None;
+    }
+    let hot_x = f32::from_bits(u32::from_be_bytes(p[0..4].try_into().ok()?));
+    let hot_y = f32::from_bits(u32::from_be_bytes(p[4..8].try_into().ok()?));
+    let width_pt = f32::from_bits(u32::from_be_bytes(p[8..12].try_into().ok()?));
+    let height_pt = f32::from_bits(u32::from_be_bytes(p[12..16].try_into().ok()?));
+    if !hot_x.is_finite() || !hot_y.is_finite() || !(1.0..=256.0).contains(&width_pt) || !(1.0..=256.0).contains(&height_pt) {
+        return None;
+    }
+
+    let mut dec = png::Decoder::new(&p[16..]);
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let bytes = &buf[..info.buffer_size()];
+    let (w, h) = (info.width as usize, info.height as usize);
+    if w == 0 || h == 0 || w > 512 || h > 512 {
+        return None;
+    }
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity(w * h * 4);
+            for px in bytes.chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity(w * h * 4);
+            for px in bytes.chunks_exact(2) {
+                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity(w * h * 4);
+            for &g in bytes {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+
+    Some(CursorShape {
+        hot_x: hot_x.clamp(0.0, width_pt),
+        hot_y: hot_y.clamp(0.0, height_pt),
+        width_pt,
+        height_pt,
+        img_w: w,
+        img_h: h,
+        rgba,
+    })
 }

@@ -23,6 +23,8 @@ serde_json = "1"
 dirs = "5"
 rand = "0.8"
 bytemuck = { version = "1", features = ["derive"] }
+png = "0.17"
+cpal = "0.15"
 tray-icon = { version = "0.26", default-features = false, features = ["ksni"] }
 log = "0.4"
 env_logger = "0.11"

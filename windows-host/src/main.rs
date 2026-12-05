@@ -2,7 +2,9 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
 mod clipboard;
+mod cursor;
 mod display;
 mod files;
 mod host;

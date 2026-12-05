@@ -1,6 +1,8 @@
 //! Host coordinator: sessions, active display/source, video pipeline, input, clipboard, files, settings.
 
+use crate::audio::AudioCapture;
 use crate::clipboard;
+use crate::cursor::CursorWatcher;
 use crate::display::{apply_mode, current_mode, enumerate_monitors, fit_mode, MonitorInfo};
 use crate::files;
 use crate::identity::{Devices, Identity};
@@ -42,6 +44,9 @@ struct Inner {
     active: Value,
     running: Option<StreamSpec>,
     pipeline: Option<PipelineHandle>,
+    cursor_watcher: Option<CursorWatcher>,
+    last_cursor_shape: Option<Vec<u8>>,
+    audio_capture: Option<AudioCapture>,
     idle_since: Option<Instant>,
     fail_count: u32,
     retry_after: Option<Instant>,
@@ -121,6 +126,9 @@ impl Host {
                 active: json!({"none": {}}),
                 running: None,
                 pipeline: None,
+                cursor_watcher: None,
+                last_cursor_shape: None,
+                audio_capture: None,
                 idle_since: None,
                 fail_count: 0,
                 retry_after: None,
@@ -441,6 +449,7 @@ impl Host {
             "cursorInVideo": cursor_in_video,
             "clipboard": 1,
             "files": 1,
+            "audio": 1,
         });
         if let Some(ref mac) = self.wol_mac {
             wl["wolMac"] = json!(mac);
@@ -571,13 +580,51 @@ impl Host {
     }
 
     fn stop_stream(&self) {
-        let pipe = {
+        let (pipe, cw, ac) = {
             let mut inner = self.inner.lock().unwrap();
             inner.running = None;
-            inner.pipeline.take()
+            (
+                inner.pipeline.take(),
+                inner.cursor_watcher.take(),
+                inner.audio_capture.take(),
+            )
         };
         if let Some(p) = pipe {
             p.stop();
+        }
+        if let Some(c) = cw {
+            c.stop();
+        }
+        if let Some(a) = ac {
+            a.stop();
+        }
+    }
+
+    fn sync_audio_capture(self: &Arc<Self>) {
+        let (want, has_cap) = {
+            let inner = self.inner.lock().unwrap();
+            let want = !self.test_source
+                && !inner.settings.paused
+                && inner
+                    .sessions
+                    .iter()
+                    .any(|s| s.audio_enabled.load(Ordering::Relaxed));
+            (want, inner.audio_capture.is_some())
+        };
+        if want && !has_cap {
+            let h = self.clone();
+            let cap = AudioCapture::start(Arc::new(move |payload| {
+                let msg = wire::pack(wire::AUDIO_DATA, &payload, false, None);
+                let sessions = h.inner.lock().unwrap().sessions.clone();
+                for s in &sessions {
+                    s.send_audio(msg.clone());
+                }
+            }));
+            self.inner.lock().unwrap().audio_capture = Some(cap);
+        } else if !want && has_cap {
+            if let Some(a) = self.inner.lock().unwrap().audio_capture.take() {
+                a.stop();
+            }
         }
     }
 
@@ -626,14 +673,32 @@ impl Host {
         });
 
         let pipe = PipelineHandle::start(spec.clone(), on_au, on_fail);
+        let cw = if !spec.test_source {
+            let h = self.clone();
+            Some(CursorWatcher::start(Arc::new(move |blob| {
+                let msg = wire::pack(wire::CURSOR_SHAPE, &blob, false, None);
+                let sessions = {
+                    let mut inner = h.inner.lock().unwrap();
+                    inner.last_cursor_shape = Some(blob);
+                    inner.sessions.clone()
+                };
+                for s in &sessions {
+                    s.send(msg.clone());
+                }
+            })))
+        } else {
+            None
+        };
         {
             let mut inner = self.inner.lock().unwrap();
             inner.running = Some(spec);
             inner.pipeline = Some(pipe);
+            inner.cursor_watcher = cw;
             inner.last_frames = (0, Instant::now());
             inner.rate_mark = (0, Instant::now());
             inner.retry_after = None;
         }
+        self.sync_audio_capture();
         self.broadcast_settings(None);
         self.broadcast_window_list();
         self.notify_status();
@@ -693,6 +758,7 @@ impl Host {
         while !self.quit_flag.load(Ordering::Relaxed) {
             if self.apply_needed.swap(false, Ordering::SeqCst) {
                 self.apply_stream();
+                self.sync_audio_capture();
             }
 
             let mut need_restart = false;
@@ -865,6 +931,9 @@ impl DoorHandler for Host {
         session.send(wire::jmsg(wire::WINDOW_LIST, &wl));
         session.send(wire::jmsg(wire::HOST_SETTINGS, &hs));
         session.send(wire::jmsg(wire::APP_LIST, &json!([])));
+        if let Some(blob) = self.inner.lock().unwrap().last_cursor_shape.clone() {
+            session.send(wire::pack(wire::CURSOR_SHAPE, &blob, false, None));
+        }
         self.apply_needed.store(true, Ordering::SeqCst);
         if has_pipe {
             if let Some(ref p) = self.inner.lock().unwrap().pipeline {
@@ -1002,6 +1071,15 @@ impl DoorHandler for Host {
                             files::send_paths(&paths, &next_id, &send_ctrl, &send_bulk);
                         })
                         .ok();
+                }
+            }
+            wire::AUDIO_CONTROL => {
+                if let Ok(v) = serde_json::from_slice::<Value>(payload) {
+                    if let Some(en) = v["enabled"].as_bool() {
+                        session.audio_enabled.store(en, Ordering::Relaxed);
+                        log::info!("{}: audio {}", session.name, if en { "on" } else { "off" });
+                        self.apply_needed.store(true, Ordering::SeqCst);
+                    }
                 }
             }
             _ => {}

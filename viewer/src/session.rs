@@ -1,5 +1,6 @@
 //! One session with a host: hello, the catalog, video, pings, and what this viewer sends.
 
+use crate::audio::Player as AudioPlayer;
 use crate::identity::Identity;
 use crate::tls::{self, TlsConn};
 use crate::wire;
@@ -17,6 +18,8 @@ pub enum Event {
     Ended(String),
     /// A short note for the person (file transfers).
     Note(String),
+    /// Remote cursor shape PNG + hotspot (kind 14).
+    CursorShape(wire::CursorShape),
 }
 
 /// One access unit for the decoder.
@@ -42,6 +45,7 @@ pub struct Session {
     wake: Arc<dyn Fn() + Send + Sync>,
     file_id: Arc<AtomicU32>,
     sending: Arc<AtomicBool>,
+    audio: Arc<Mutex<Option<AudioPlayer>>>,
     pub frames: Arc<AtomicU32>,
     pub host_fp: [u8; 32],
     pub peer_addr: String,
@@ -69,6 +73,7 @@ impl Session {
         // last stats report, and the latest measured RTT (-1 until a pong arrives).
         let age_max = Arc::new(AtomicU32::new(0));
         let rtt_ms = Arc::new(AtomicI64::new(-1));
+        let audio: Arc<Mutex<Option<AudioPlayer>>> = Arc::new(Mutex::new(None));
 
         {
             let (conn, alive, frames, wake) = (conn.clone(), alive.clone(), frames.clone(), wake.clone());
@@ -76,6 +81,7 @@ impl Session {
             let rtt_ms_r = rtt_ms.clone();
             let sill_clip_r = sill_clip.clone();
             let listed_r = listed.clone();
+            let audio_r = audio.clone();
             let mut incoming = crate::files::Incoming::default();
             std::thread::Builder::new().name("session read".into()).spawn(move || {
                 let mut params: Option<(usize, Vec<Vec<u8>>)> = None;
@@ -153,7 +159,20 @@ impl Session {
                                 }
                             }
                         }
-                        _ => {} // ticks, icons, thumbnails, cursor shapes, menus: not used here
+                        wire::CURSOR_SHAPE => {
+                            if let Some(cs) = wire::parse_cursor_shape(&m.payload) {
+                                let _ = events.send(Event::CursorShape(cs));
+                                wake();
+                            }
+                        }
+                        wire::AUDIO_DATA => {
+                            if let Ok(guard) = audio_r.lock() {
+                                if let Some(player) = guard.as_ref() {
+                                    player.push_packet(&m.payload);
+                                }
+                            }
+                        }
+                        _ => {} // ticks, icons, thumbnails, menus: not used here
                     }
                     alive.load(Ordering::Relaxed)
                 });
@@ -226,7 +245,7 @@ impl Session {
         let host_fp = conn.peer_fp;
         let peer_addr = conn.peer_addr.clone();
         Ok(Session { conn, alive, focused, clip_last, sill_clip, listed, events: events_out, wake, file_id: Arc::new(AtomicU32::new(1)),
-                     sending: Arc::new(AtomicBool::new(false)), frames, host_fp, peer_addr })
+                     sending: Arc::new(AtomicBool::new(false)), audio, frames, host_fp, peer_addr })
     }
 
     pub fn send(&self, kind: u8, v: &Value) {
@@ -283,12 +302,38 @@ impl Session {
         self.send(wire::FILE_REQUEST, &json!({}));
     }
 
+    /// Turn system audio streaming from the host on or off.
+    pub fn set_audio(&self, enabled: bool) -> bool {
+        if enabled {
+            let mut guard = self.audio.lock().unwrap();
+            if guard.is_none() {
+                match AudioPlayer::open() {
+                    Ok(p) => *guard = Some(p),
+                    Err(e) => {
+                        log::warn!("audio playback unavailable: {e}");
+                        return false;
+                    }
+                }
+            }
+            if let Some(p) = guard.as_ref() {
+                p.set_enabled(true);
+            }
+        } else if let Some(p) = self.audio.lock().unwrap().as_ref() {
+            p.set_enabled(false);
+        }
+        self.send(wire::AUDIO_CONTROL, &json!({"enabled": enabled}));
+        enabled
+    }
+
     pub fn input(&self, v: Value) {
         self.send(wire::INPUT, &v);
     }
 
     pub fn stop(&self) {
         self.alive.store(false, Ordering::Relaxed);
+        if let Ok(mut guard) = self.audio.lock() {
+            *guard = None;
+        }
         self.conn.shutdown();
     }
 }

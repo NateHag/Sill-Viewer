@@ -26,6 +26,7 @@ rand = "0.8"
 uuid = { version = "1", features = ["v4"] }
 crc32fast = "1"
 qrcode = { version = "0.14", default-features = false }
+png = "0.17"
 log = "0.4"
 env_logger = "0.11"
 
@@ -49,6 +50,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",

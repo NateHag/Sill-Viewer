@@ -93,11 +93,13 @@ enum OutKind {
     Control,
     Frame,
     Bulk,
+    Audio,
 }
 
 struct OutQueue {
     items: VecDeque<(Vec<u8>, OutKind)>,
     pending_frames: usize,
+    pending_audio: usize,
     bulk_bytes: usize,
     waiting_key: bool,
     withheld: u64,
@@ -120,6 +122,7 @@ pub struct Session {
     pub fps: AtomicU64,
     pub hello: Mutex<Option<Value>>,
     pub clip_sub: AtomicBool,
+    pub audio_enabled: AtomicBool,
     pub stats_logged: Mutex<Option<Instant>>,
     pub incoming_files: Mutex<crate::files::Incoming>,
     sock: TcpStream,
@@ -138,6 +141,7 @@ impl Session {
             out_lock: Mutex::new(OutQueue {
                 items: VecDeque::new(),
                 pending_frames: 0,
+                pending_audio: 0,
                 bulk_bytes: 0,
                 waiting_key: true,
                 withheld: 0,
@@ -151,6 +155,7 @@ impl Session {
             fps: AtomicU64::new(60),
             hello: Mutex::new(None),
             clip_sub: AtomicBool::new(false),
+            audio_enabled: AtomicBool::new(false),
             stats_logged: Mutex::new(None),
             incoming_files: Mutex::new(crate::files::Incoming::default()),
             sock,
@@ -163,6 +168,19 @@ impl Session {
             return;
         }
         q.items.push_back((data, OutKind::Control));
+        self.out_cv.notify_all();
+    }
+
+    pub fn send_audio(&self, data: Vec<u8>) {
+        if !self.audio_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut q = self.out_lock.lock().unwrap();
+        if !q.alive || q.closing_after_flush || q.pending_audio >= 4 {
+            return;
+        }
+        q.pending_audio += 1;
+        q.items.push_back((data, OutKind::Audio));
         self.out_cv.notify_all();
     }
 
@@ -596,6 +614,7 @@ fn run_session(
                         q.last_progress = now;
                         match kind {
                             OutKind::Frame => q.pending_frames = q.pending_frames.saturating_sub(1),
+                            OutKind::Audio => q.pending_audio = q.pending_audio.saturating_sub(1),
                             OutKind::Bulk => {
                                 q.bulk_bytes = q.bulk_bytes.saturating_sub(len);
                                 session.out_cv.notify_all();
