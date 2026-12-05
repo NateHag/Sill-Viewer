@@ -49,6 +49,83 @@ pub fn local_addresses() -> Vec<String> {
     ranked.into_iter().map(|(_, ip)| ip).collect()
 }
 
+/// Primary physical Ethernet/Wi-Fi MAC address (`AA:BB:CC:DD:EE:FF`) for Wake-on-LAN.
+pub fn primary_mac() -> Option<String> {
+    use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::AF_UNSPEC;
+
+    const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
+    const IF_TYPE_IEEE80211: u32 = 71;
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size = 16 * 1024u32;
+    let mut buf: Vec<u8> = vec![0u8; size as usize];
+
+    unsafe {
+        let mut ret = GetAdaptersAddresses(
+            AF_UNSPEC.0 as u32,
+            flags,
+            None,
+            Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+            &mut size,
+        );
+        if ret == ERROR_BUFFER_OVERFLOW.0 {
+            buf.resize(size as usize, 0);
+            ret = GetAdaptersAddresses(
+                AF_UNSPEC.0 as u32,
+                flags,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut size,
+            );
+        }
+        if ret != 0 {
+            return None;
+        }
+
+        let mut candidates: Vec<(u8, String)> = Vec::new();
+        let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !cur.is_null() {
+            let a = &*cur;
+            if a.OperStatus == IfOperStatusUp
+                && a.PhysicalAddressLength == 6
+                && (a.IfType == IF_TYPE_ETHERNET_CSMACD || a.IfType == IF_TYPE_IEEE80211)
+            {
+                let friendly = a.FriendlyName.to_string().unwrap_or_default().to_lowercase();
+                let desc = a.Description.to_string().unwrap_or_default().to_lowercase();
+                let skip = friendly.contains("vethernet")
+                    || friendly.contains("wsl")
+                    || friendly.contains("tailscale")
+                    || friendly.contains("loopback")
+                    || desc.contains("virtual")
+                    || desc.contains("hyper-v")
+                    || desc.contains("vmware")
+                    || desc.contains("virtualbox")
+                    || desc.contains("tailscale")
+                    || desc.contains("tap-windows");
+                let mac = &a.PhysicalAddress[..6];
+                let valid = mac != [0; 6] && mac != [0xFF; 6];
+                if !skip && valid {
+                    let rank = if a.IfType == IF_TYPE_ETHERNET_CSMACD { 0 } else { 1 };
+                    let s = format!(
+                        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+                    );
+                    candidates.push((rank, s));
+                }
+            }
+            cur = a.Next;
+        }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        candidates.into_iter().next().map(|(_, m)| m)
+    }
+}
+
 pub struct Advertiser {
     daemon: Option<ServiceDaemon>,
     fullname: Option<String>,

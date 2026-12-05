@@ -47,6 +47,29 @@ def local_addresses():
     return [ip for _, ip in sorted(found)]
 
 
+def primary_mac():
+    """Primary physical Ethernet/Wi-Fi MAC address (uppercase AA:BB:CC:DD:EE:FF) for Wake-on-LAN."""
+    try:
+        out = subprocess.run(["ip", "-j", "addr", "show"], capture_output=True, text=True, timeout=3).stdout
+        ifaces = json.loads(out)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    found = []
+    for iface in ifaces:
+        name = iface.get("ifname", "")
+        if (name.startswith(SKIP_IFACES) or name.startswith(("tailscale", "wg", "tun", "tap"))
+                or "UP" not in iface.get("flags", []) or iface.get("link_type") != "ether"):
+            continue
+        mac = (iface.get("address") or "").strip().upper()
+        if len(mac) != 17 or mac in ("00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF"):
+            continue
+        has_v4 = any(a.get("family") == "inet" and a.get("scope") == "global" for a in iface.get("addr_info", []))
+        is_wifi = name.startswith(("wl", "wlan"))
+        rank = (0 if has_v4 else 1, 1 if is_wifi else 0, name)
+        found.append((rank, mac))
+    return sorted(found)[0][1] if found else None
+
+
 def unlock_desktop():
     """Unlocks this user's GNOME desktop. GNOME's lock screen refuses every screen cast, so a
     paired device would wait for a picture forever. gnome-shell follows logind's Unlock signal,
@@ -198,13 +221,17 @@ class Host:
         if self.mutter:
             windows.append({"id": VIRTUAL_ID, "title": "A screen sized to this device", "appName": "Virtual Display",
                             "bundleID": "linux.virtual", "width": 0, "height": 0})
-        return {"macName": self.name, "windows": windows, "active": self.active, "launchID": self.launch_id,
-                "hostVersion": "0.1.0", "protocol": wire.PROTOCOL,
-                # Sill Viewer reads these; Sill on iPhone and iPad leaves them out.
-                "hostBuild": updates.BUILD, "hostUpdate": self.updates.available,
-                "hostCanUpdate": updates.can_update(),
-                "cursorInVideo": bool(self.running.cursor) if self.running is not None else False,
-                "clipboard": 1, "files": 1}
+        wl = {"macName": self.name, "windows": windows, "active": self.active, "launchID": self.launch_id,
+              "hostVersion": "0.1.0", "protocol": wire.PROTOCOL,
+              # Sill Viewer reads these; Sill on iPhone and iPad leaves them out.
+              "hostBuild": updates.BUILD, "hostUpdate": self.updates.available,
+              "hostCanUpdate": updates.can_update(),
+              "cursorInVideo": bool(self.running.cursor) if self.running is not None else False,
+              "clipboard": 1, "files": 1}
+        mac = primary_mac()
+        if mac:
+            wl["wolMac"] = mac
+        return wl
 
     def settings_state(self, answering=None):
         s = self.settings

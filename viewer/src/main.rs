@@ -22,6 +22,7 @@ mod tray;
 #[cfg(windows)]
 mod win;
 mod wire;
+mod wol;
 
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};

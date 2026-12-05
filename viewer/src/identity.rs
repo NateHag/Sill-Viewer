@@ -102,6 +102,8 @@ pub struct SavedHost {
     pub recognition_key: Option<String>,
     #[serde(rename = "lastAddress")]
     pub last_address: Option<String>,
+    #[serde(rename = "wolMac", default, skip_serializing_if = "Option::is_none")]
+    pub wol_mac: Option<String>,
 }
 
 impl SavedHost {

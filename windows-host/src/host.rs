@@ -5,7 +5,7 @@ use crate::display::{enumerate_monitors, MonitorInfo};
 use crate::files;
 use crate::identity::{Devices, Identity};
 use crate::input::{CommandKey, InputController};
-use crate::mdns::{local_addresses, Advertiser};
+use crate::mdns::{local_addresses, primary_mac, Advertiser};
 use crate::net::{Door, DoorHandler, Session};
 use crate::pairing::{PairEvent, Pairing};
 use crate::settings::Settings;
@@ -57,6 +57,7 @@ pub struct Host {
     pub open: bool,
     pub test_source: bool,
     launch_id: String,
+    wol_mac: Option<String>,
     pub identity: Arc<Identity>,
     pub devices: Arc<Devices>,
     pub pairing: Arc<Pairing>,
@@ -96,6 +97,10 @@ impl Host {
         txt.insert("r".into(), identity.recognition_tag());
         let advertiser = Advertiser::start(&cfg.name, actual_port, txt);
 
+        let wol_mac = primary_mac();
+        if let Some(ref m) = wol_mac {
+            log::info!("Wake-on-LAN MAC: {m}");
+        }
         let now = Instant::now();
         let host = Arc::new(Self {
             name: cfg.name.clone(),
@@ -103,6 +108,7 @@ impl Host {
             open: cfg.open,
             test_source: cfg.test_source,
             launch_id: uuid::Uuid::new_v4().to_string().to_uppercase(),
+            wol_mac,
             identity,
             devices,
             pairing,
@@ -299,7 +305,7 @@ impl Host {
             })
             .collect();
         let cursor_in_video = inner.running.as_ref().map(|r| r.cursor_in_video).unwrap_or(false);
-        json!({
+        let mut wl = json!({
             "macName": self.name,
             "windows": windows,
             "active": inner.active,
@@ -309,7 +315,11 @@ impl Host {
             "cursorInVideo": cursor_in_video,
             "clipboard": 1,
             "files": 1,
-        })
+        });
+        if let Some(ref mac) = self.wol_mac {
+            wl["wolMac"] = json!(mac);
+        }
+        wl
     }
 
     fn settings_state_locked(&self, inner: &Inner, answering: Option<Value>) -> Value {

@@ -105,5 +105,6 @@ pub fn pair_with_code(addr: &str, id: &Identity, code: &str, pin: Option<[u8; 32
         fingerprint: b64u(&fp_mac),
         recognition_key: r["recognitionKey"].as_str().map(String::from),
         last_address: Some(addr.to_string()),
+        wol_mac: crate::wol::lookup_arp_mac(addr),
     })
 }

@@ -8,6 +8,7 @@ use crate::pairing;
 use crate::render::{self, VideoCallback};
 use crate::tray::{self, Tray};
 use crate::session::{Event, Session};
+use crate::wol;
 use crate::wire;
 use eframe::egui::{self, Color32, Modifiers, Pos2, Rect, RichText, Vec2};
 use eframe::egui_wgpu;
@@ -50,6 +51,7 @@ enum Task {
     Asked(Result<(String, [u8; 32]), String>),
     Paired(Result<SavedHost, String>),
     Connected(Result<Box<Live>, String>, Target),
+    LearnedMac(String, String),
 }
 
 struct Live {
@@ -91,6 +93,8 @@ struct Live {
     /// The window's real full screen state, as last seen: the OS can change it (the Mac's green
     /// button, Ctrl+Cmd+F, F11 on Linux), and then the app follows.
     os_fullscreen: Option<bool>,
+    /// The host's advertised hardware MAC address for Wake-on-LAN, if reported in WINDOW_LIST.
+    learned_wol_mac: Option<String>,
     /// The full screen bar: when the pointer reached the top edge, whether the bar shows, and
     /// where it ends (to keep it while the pointer is on it).
     bar_hold: Option<Instant>,
@@ -118,6 +122,10 @@ pub struct App {
     quitting: bool,
     /// The paired computer whose Forget was clicked once (the second click confirms).
     forget_confirm: Option<String>,
+    /// Inline MAC address editor for Wake-on-LAN: (mac_id, display_name, text).
+    wol_edit: Option<(String, String, String)>,
+    /// Short Wake-on-LAN feedback banner on the Home screen: (message, is_error, timestamp).
+    wol_notice: Option<(String, bool, Instant)>,
 }
 
 impl App {
@@ -152,6 +160,8 @@ impl App {
             tray,
             quitting: false,
             forget_confirm: None,
+            wol_edit: None,
+            wol_notice: None,
         }
     }
 
@@ -313,6 +323,7 @@ impl App {
                     settings: None, rtt: 0.0, sent_viewport: (0.0, 0.0, 0, 0, 0, 0), match_screen: false, sent_mods: Modifiers::NONE,
                     keys_down: vec![], buttons_down: vec![], scroll_open: None, last_pos: (0.5, 0.5), token: 0, fps: 60,
                     cursor_in_video: false, fullscreen: false, os_fullscreen: None,
+                    learned_wol_mac: None,
                     bar_hold: None, bar_shown: false, bar_bottom: 0.0, bar_last_y: f32::MAX,
                 })
             });
@@ -384,9 +395,26 @@ impl App {
                 Task::Connected(r, target) => match r {
                     Ok(live) => {
                         if let Some(saved) = &target.saved {
-                            if let Some(h) = self.hosts.iter_mut().find(|h| h.mac_id == saved.mac_id) {
+                            let need_mac = if let Some(h) = self.hosts.iter_mut().find(|h| h.mac_id == saved.mac_id) {
                                 h.last_address = Some(target.addr.clone());
                                 identity::save_hosts(&self.hosts);
+                                h.wol_mac.is_none()
+                            } else {
+                                false
+                            };
+                            if need_mac {
+                                let (mac_id, peer, tx, wake) = (
+                                    saved.mac_id.clone(),
+                                    live.session.peer_addr.clone(),
+                                    self.tasks.0.clone(),
+                                    self.wake.clone(),
+                                );
+                                std::thread::spawn(move || {
+                                    if let Some(mac) = wol::lookup_arp_mac(&peer) {
+                                        let _ = tx.send(Task::LearnedMac(mac_id, mac));
+                                        wake();
+                                    }
+                                });
                             }
                         }
                         self.screen = Screen::Stream(live, target);
@@ -399,6 +427,53 @@ impl App {
                         }
                     }
                 },
+                Task::LearnedMac(mac_id, wol_mac) => {
+                    self.save_wol_mac(&mac_id, &wol_mac, false);
+                }
+            }
+        }
+    }
+
+    fn save_wol_mac(&mut self, mac_id: &str, wol_mac: &str, overwrite: bool) {
+        if let Some(h) = self.hosts.iter_mut().find(|h| h.mac_id == mac_id) {
+            if overwrite || h.wol_mac.is_none() {
+                if h.wol_mac.as_deref() != Some(wol_mac) {
+                    h.wol_mac = Some(wol_mac.to_string());
+                    identity::save_hosts(&self.hosts);
+                    log::info!("saved Wake-on-LAN MAC {wol_mac} for {}", h.name);
+                }
+            }
+        }
+    }
+
+    fn wake_button(&mut self, ui: &mut egui::Ui, host: &SavedHost) {
+        let tip = match &host.wol_mac {
+            Some(m) => format!("Send Wake-on-LAN to {m}\nRight-click to edit MAC address."),
+            None => "Set this computer's MAC address and send a Wake-on-LAN packet.".into(),
+        };
+        let resp = ui.button("Wake on LAN").on_hover_text(tip);
+        if resp.secondary_clicked() {
+            self.wol_edit = Some((
+                host.mac_id.clone(),
+                host.name.clone(),
+                host.wol_mac.clone().unwrap_or_default(),
+            ));
+        } else if resp.clicked() {
+            if let Some(mac) = &host.wol_mac {
+                match wol::send_wake(mac, host.last_address.as_deref()) {
+                    Ok(canon) => {
+                        self.wol_notice = Some((
+                            format!("Sent Wake-on-LAN to {} ({canon}).", host.name),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
+                    Err(e) => {
+                        self.wol_notice = Some((format!("{}: {e}", host.name), true, Instant::now()));
+                    }
+                }
+            } else {
+                self.wol_edit = Some((host.mac_id.clone(), host.name.clone(), String::new()));
             }
         }
     }
@@ -426,10 +501,15 @@ impl App {
                     _ => "Not paired",
                 });
                 let enabled = f.door.is_some() && f.address().is_some();
-                if ui.add_enabled(enabled, egui::Button::new(if saved.is_some() { "Connect" } else { "Pair…" })).clicked() {
-                    pick = Some(Target { name: f.name.clone(), addr: f.address().unwrap(), saved: saved.clone(),
-                                         pairing_required: f.pairing_required() });
-                }
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(enabled, egui::Button::new(if saved.is_some() { "Connect" } else { "Pair…" })).clicked() {
+                        pick = Some(Target { name: f.name.clone(), addr: f.address().unwrap(), saved: saved.clone(),
+                                             pairing_required: f.pairing_required() });
+                    }
+                    if let Some(s) = &saved {
+                        self.wake_button(ui, s);
+                    }
+                });
                 match &saved {
                     Some(s) => self.forget_button(ui, &s.mac_id),
                     None => { ui.label(""); }
@@ -440,18 +520,79 @@ impl App {
             for h in hosts.iter().filter(|h| !shown.contains(&h.mac_id)) {
                 ui.label(RichText::new(&h.name).strong());
                 ui.label("Paired, not seen now");
-                if let Some(addr) = &h.last_address {
-                    if ui.button("Connect").clicked() {
-                        pick = Some(Target { name: h.name.clone(), addr: addr.clone(), saved: Some(h.clone()),
-                                             pairing_required: true });
+                ui.horizontal(|ui| {
+                    if let Some(addr) = &h.last_address {
+                        if ui.button("Connect").clicked() {
+                            pick = Some(Target { name: h.name.clone(), addr: addr.clone(), saved: Some(h.clone()),
+                                                 pairing_required: true });
+                        }
                     }
-                } else {
-                    ui.label("");
-                }
+                    self.wake_button(ui, h);
+                });
                 self.forget_button(ui, &h.mac_id);
                 ui.end_row();
             }
         });
+        if let Some((mac_id, host_name, mut mac_input)) = self.wol_edit.take() {
+            ui.add_space(10.0);
+            let mut keep = true;
+            let mut do_save = false;
+            ui.horizontal(|ui| {
+                ui.label(format!("MAC address for {host_name}:"));
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut mac_input)
+                        .hint_text("AA:BB:CC:DD:EE:FF")
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(170.0),
+                );
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    do_save = true;
+                }
+                if ui.button("Save & Wake").clicked() {
+                    do_save = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    keep = false;
+                }
+            });
+            if do_save {
+                match wol::normalize_mac(&mac_input) {
+                    Ok(canon) => {
+                        self.save_wol_mac(&mac_id, &canon, true);
+                        let last_addr = self.hosts.iter().find(|h| h.mac_id == mac_id)
+                            .and_then(|h| h.last_address.clone());
+                        match wol::send_wake(&canon, last_addr.as_deref()) {
+                            Ok(_) => {
+                                self.wol_notice = Some((
+                                    format!("Saved {canon} and sent Wake-on-LAN to {host_name}."),
+                                    false,
+                                    Instant::now(),
+                                ));
+                                keep = false;
+                            }
+                            Err(e) => {
+                                self.wol_notice = Some((format!("{host_name}: {e}"), true, Instant::now()));
+                                keep = false;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.wol_notice = Some((e, true, Instant::now()));
+                    }
+                }
+            }
+            if keep {
+                self.wol_edit = Some((mac_id, host_name, mac_input));
+            }
+        }
+        if self.wol_notice.as_ref().is_some_and(|(_, _, t)| t.elapsed() >= Duration::from_secs(12)) {
+            self.wol_notice = None;
+        }
+        if let Some((msg, is_err, _)) = &self.wol_notice {
+            ui.add_space(8.0);
+            let color = if *is_err { Color32::LIGHT_RED } else { Color32::LIGHT_GREEN };
+            ui.colored_label(color, msg);
+        }
         if found.is_empty() && self.hosts.is_empty() {
             ui.label(RichText::new("Looking… (on Linux, the host runs as `sill-linux`)").weak());
         }
@@ -565,6 +706,16 @@ impl eframe::App for App {
                 }
             },
         };
+        let learned_wol = if let Screen::Stream(live, target) = &mut self.screen {
+            live.learned_wol_mac
+                .take()
+                .and_then(|mac| target.saved.as_ref().map(|s| (s.mac_id.clone(), mac)))
+        } else {
+            None
+        };
+        if let Some((mac_id, mac)) = learned_wol {
+            self.save_wol_mac(&mac_id, &mac, false);
+        }
         let switch = if let Screen::Stream(live, _) = &mut self.screen { live.switch_to.take() } else { None };
         if let Some(cmd) = switch {
             if let Screen::Stream(live, _) = &mut self.screen {
@@ -619,6 +770,9 @@ fn stream(ctx: &egui::Context, live: &mut Live, target: &Target) -> Option<Strin
                 // window's own cursor is the one to see, and it is exactly where the input goes.
                 live.cursor_in_video = v["cursorInVideo"] == true;
                 live.mac_name = v["macName"].as_str().unwrap_or(&target.name).to_string();
+                if let Some(mac) = v["wolMac"].as_str().and_then(|s| wol::normalize_mac(s).ok()) {
+                    live.learned_wol_mac = Some(mac);
+                }
                 live.active = v["active"].clone();
                 live.listed = true;
                 if live.active.get("none").is_none() {
