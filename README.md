@@ -45,12 +45,13 @@ the QR link, Bonjour (`_sill._tcp`).
 
 Ready-made files in the [downloads](downloads) folder:
 
+- **Windows host** (share a Windows desktop): [SillHost-windows.zip](downloads/SillHost-windows.zip). Unzip it and run "Sill Host.exe" (click the tray icon → "Enable Lock Screen Unlock" to install as a Windows Service).
 - **Linux host** (share a Linux desktop): [sill-linux-host.tar.gz](downloads/sill-linux-host.tar.gz).
   Ubuntu with GNOME on Wayland. Unpack it, then in the `sill-linux-host` folder run `./install.sh`.
 
-- **Windows:** [SillViewer-windows.zip](downloads/SillViewer-windows.zip). Unzip it and run "Sill Viewer.exe".
-- **Linux:** [SillViewer-linux.tar.gz](downloads/SillViewer-linux.tar.gz). Needs FFmpeg 6 or later. Run `./sill-viewer`.
-- **Mac:** build it with `viewer/build-mac.sh` (see [viewer/README.md](viewer/README.md)).
+- **Windows viewer:** [SillViewer-windows.zip](downloads/SillViewer-windows.zip). Unzip it and run "Sill Viewer.exe".
+- **Linux viewer:** [SillViewer-linux.tar.gz](downloads/SillViewer-linux.tar.gz). Needs FFmpeg 6 or later. Run `./sill-viewer`.
+- **Mac viewer:** build it with `viewer/build-mac.sh` (see [viewer/README.md](viewer/README.md)).
 
 Every push also builds the viewer for Windows, Mac and Linux (Actions tab, the run's artifacts).
 A tag such as `v0.2.0` makes a release with the downloads attached.
