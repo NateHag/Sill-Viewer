@@ -102,6 +102,9 @@ See [`linux-host/README.md`](linux-host/README.md).
 
 See [`viewer/README.md`](viewer/README.md).
 
-## License
+## License & Disclaimer
 
-Apache-2.0, as Sill.
+Licensed under the [Apache License 2.0](LICENSE).
+[`mac-host/`](mac-host/) is an unofficial derivative of [Sill](https://github.com/Saffsanity/sill) (Copyright 2026 Noah Saffer, Apache-2.0); see [`mac-host/NOTICE`](mac-host/NOTICE) for attribution and a summary of changes.
+
+This software is provided "as is", without warranty of any kind — **no warranties or guarantees are implied**. Use at your own risk.

@@ -1,7 +1,7 @@
 Sill Desktop Host
 An unofficial build of Sill's Mac host.
 
-Based on Sill (https://github.com/Saffsanity/sill), Copyright its authors,
+Based on Sill (https://github.com/Saffsanity/sill), Copyright 2026 Noah Saffer,
 licensed under the Apache License, Version 2.0 (see LICENSE).
 Upstream commit: see UPSTREAM_COMMIT.
 
@@ -19,8 +19,13 @@ Additions:
   hooks in StreamCoordinator; Viewport.pixelWidth/pixelHeight/pixelScale;
   HostSettingsState.pixelMatch).
 - Wakes the screens for a viewer and keeps them awake while one is connected; restarts the
-  stream when the screens wake (Sources/SillHost/HostWake.swift; hooks in StreamCoordinator).
+  stream when the screens wake; advertises primary MAC address for Wake-on-LAN
+  (Sources/SillHost/HostWake.swift; WindowList.wolMac; hooks in StreamCoordinator).
+- System audio streaming to Sill Viewer (Sources/SillHost/HostAudio.swift; message kinds 207–208
+  in StreamMessage.swift; WindowList.audio; WindowCapture audio output; StreamServer.sendAudio;
+  hooks in StreamCoordinator).
 - Builds with only the Command Line Tools: @State replaced by ViewState (no SwiftUI macro plugin).
 Later additions are listed in README.md.
 
 This project is not made by, or affiliated with, the Sill team.
+Provided "as is" under Apache-2.0 — no warranties or guarantees are implied.

@@ -48,7 +48,12 @@ ADDED
 
 - Fit screen and Match this screen for the whole desktop (a virtual screen of the viewer's size
   becomes the main screen; the real screens come back when you turn it off or disconnect).
-- Wakes the screens for a viewer and keeps them awake while one is connected.
+- Wakes the screens for a viewer and keeps them awake while one is connected; advertises this Mac's
+  primary MAC address so Sill Viewer can send Wake-on-LAN.
+- System audio streaming to Sill Viewer (ScreenCaptureKit audio, toggled via Audio/Muted in the viewer).
+
+DISCLAIMER
+Provided "as is" under Apache-2.0 — no warranties or guarantees are implied. Use at your own risk.
 
 PLANNED ADDITIONS
 - Scale menu: the Mac redraws bigger for a small viewer screen.
