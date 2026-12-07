@@ -89,8 +89,8 @@ struct Live {
     /// The host supports system audio streaming ("audio": 1 in WINDOW_LIST).
     audio_ok: bool,
     audio_on: bool,
-    /// Latest decoded remote cursor shape (texture, hot_x, hot_y, width_pt, height_pt).
-    remote_cursor: Option<(egui::TextureHandle, f32, f32, f32, f32)>,
+    /// Latest decoded remote cursor geometry (hot_x, hot_y, width_pt, height_pt); texture lives on `App`.
+    remote_cursor: Option<(f32, f32, f32, f32)>,
     settings: Option<Value>,
     rtt: f64,
     sent_viewport: (f32, f32, u32, u32, u32, u32),
@@ -146,6 +146,10 @@ pub struct App {
     arp_probed: std::collections::HashSet<String>,
     /// macOS: close was clicked while in full screen; exit full screen first, then minimize.
     pending_minimize: Option<Instant>,
+    /// Reusable remote cursor texture kept alive across updates & sessions: egui-wgpu 0.29 calls
+    /// `texture.destroy()` on freed textures before `Queue::submit()`, so dropping a newly
+    /// uploaded or drawn `TextureHandle` in the same frame panics wgpu validation.
+    remote_cursor_tex: Option<egui::TextureHandle>,
 }
 
 impl App {
@@ -185,6 +189,7 @@ impl App {
             waking: None,
             arp_probed: std::collections::HashSet::new(),
             pending_minimize: None,
+            remote_cursor_tex: None,
         }
     }
 
@@ -885,7 +890,7 @@ impl eframe::App for App {
                     std::mem::replace(&mut self.screen, Screen::Home { status: String::new() })
                 }
             }
-            Screen::Stream(mut live, target) => match stream(ctx, &mut live, &target) {
+            Screen::Stream(mut live, target) => match stream(ctx, &mut live, &target, &mut self.remote_cursor_tex) {
                 None => Screen::Stream(live, target),
                 Some(why) => {
                     live.session.stop();
@@ -956,7 +961,8 @@ fn setting(live: &mut Live, field: &str, value: Value) {
 }
 
 /// The stream screen. Returns Some(reason) when the session should end.
-fn stream(ctx: &egui::Context, live: &mut Live, target: &Target) -> Option<String> {
+fn stream(ctx: &egui::Context, live: &mut Live, target: &Target, cursor_tex: &mut Option<egui::TextureHandle>) -> Option<String> {
+    let mut latest_cursor = None;
     while let Ok(ev) = live.events.try_recv() {
         match ev {
             Event::WindowList(v) => {
@@ -983,9 +989,7 @@ fn stream(ctx: &egui::Context, live: &mut Live, target: &Target) -> Option<Strin
             Event::HostSettings(v) => live.settings = Some(v),
             Event::Note(t) => live.note = Some((t, Instant::now())),
             Event::CursorShape(cs) => {
-                let img = egui::ColorImage::from_rgba_unmultiplied([cs.img_w, cs.img_h], &cs.rgba);
-                let tex = ctx.load_texture("remote-cursor", img, egui::TextureOptions::LINEAR);
-                live.remote_cursor = Some((tex, cs.hot_x, cs.hot_y, cs.width_pt, cs.height_pt));
+                latest_cursor = Some(cs);
             }
             Event::Rtt(ms) => live.rtt = if live.rtt == 0.0 { ms } else { live.rtt * 0.8 + ms * 0.2 },
             Event::Goodbye(v) => {
@@ -994,6 +998,14 @@ fn stream(ctx: &egui::Context, live: &mut Live, target: &Target) -> Option<Strin
             }
             Event::Ended(why) => return Some(format!("{}: {why}", live.mac_name)),
         }
+    }
+    if let Some(cs) = latest_cursor {
+        let img = egui::ColorImage::from_rgba_unmultiplied([cs.img_w, cs.img_h], &cs.rgba);
+        match cursor_tex {
+            Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
+            None => *cursor_tex = Some(ctx.load_texture("remote-cursor", img, egui::TextureOptions::LINEAR)),
+        }
+        live.remote_cursor = Some((cs.hot_x, cs.hot_y, cs.width_pt, cs.height_pt));
     }
     // Nothing streams: pick the Desktop, 0.5 s after a failed try, doubling to 8 s. A host that
     // cannot start its desktop answers each pick with "none" at once, so without the pause the two
@@ -1120,12 +1132,12 @@ fn stream(ctx: &egui::Context, live: &mut Live, target: &Target) -> Option<Strin
             && !(live.fullscreen && live.bar_shown)
             && !ctx.memory(|m| m.any_popup_open())
         {
-            if let (Some((ref tex, hx, hy, cw, ch)), Some(pos)) =
-                (&live.remote_cursor, ctx.input(|i| i.pointer.hover_pos()))
+            if let (Some(tex), Some((hx, hy, cw, ch)), Some(pos)) =
+                (cursor_tex.as_ref(), live.remote_cursor, ctx.input(|i| i.pointer.hover_pos()))
             {
                 if shown.contains(pos) {
                     ctx.set_cursor_icon(egui::CursorIcon::None);
-                    let cr = Rect::from_min_size(Pos2::new(pos.x - *hx, pos.y - *hy), Vec2::new(*cw, *ch));
+                    let cr = Rect::from_min_size(Pos2::new(pos.x - hx, pos.y - hy), Vec2::new(cw, ch));
                     ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("remote-cursor")))
                         .image(tex.id(), cr, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                 }
