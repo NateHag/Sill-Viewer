@@ -927,6 +927,7 @@ impl DoorHandler for Host {
             session.close(Some(self.paused_goodbye()));
             return;
         }
+        crate::input::wake_display();
         self.input.lock().unwrap().add_session(session.id);
         session.send(wire::jmsg(wire::WINDOW_LIST, &wl));
         session.send(wire::jmsg(wire::HOST_SETTINGS, &hs));

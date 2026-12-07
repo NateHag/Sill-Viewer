@@ -224,6 +224,11 @@ fn main() {
         return;
     }
 
+    if !args.service_worker && !args.headless && args.port == 0 && service::is_service_running() {
+        log::info!("Sill Host Windows Service is already running.");
+        return;
+    }
+
     let wait_ms = if args.service_worker { 3000 } else { 0 };
     let _single_guard = if args.port == 0 && !args.headless {
         match acquire_single_instance(wait_ms) {

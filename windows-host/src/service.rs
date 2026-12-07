@@ -105,6 +105,28 @@ pub fn attach_input_desktop() -> Result<Option<String>, String> {
     }
 }
 
+/// Check if the `SillHost` Windows Service is currently running or starting.
+pub fn is_service_running() -> bool {
+    unsafe {
+        let Ok(scm) = OpenSCManagerW(None, None, SC_MANAGER_CONNECT) else {
+            return false;
+        };
+        let name = to_wide(SERVICE_NAME);
+        let running = match OpenServiceW(scm, PCWSTR(name.as_ptr()), 0x0004 /* SERVICE_QUERY_STATUS */) {
+            Ok(h) => {
+                let mut st = SERVICE_STATUS::default();
+                let ok = QueryServiceStatus(h, &mut st).is_ok()
+                    && (st.dwCurrentState == SERVICE_RUNNING || st.dwCurrentState == SERVICE_START_PENDING);
+                let _ = CloseServiceHandle(h);
+                ok
+            }
+            Err(_) => false,
+        };
+        let _ = CloseServiceHandle(scm);
+        running
+    }
+}
+
 /// Check if the `SillHost` Windows Service is currently installed.
 pub fn is_service_installed() -> bool {
     unsafe {

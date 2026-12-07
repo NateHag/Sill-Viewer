@@ -142,6 +142,8 @@ pub struct App {
     wol_notice: Option<(String, bool, Instant)>,
     /// Auto-connect watcher started after clicking Wake on LAN for an offline host.
     waking: Option<WakeWatch>,
+    /// Paired host IDs we already proactively checked in the OS ARP cache this launch.
+    arp_probed: std::collections::HashSet<String>,
     /// macOS: close was clicked while in full screen; exit full screen first, then minimize.
     pending_minimize: Option<Instant>,
 }
@@ -181,6 +183,7 @@ impl App {
             wol_edit: None,
             wol_notice: None,
             waking: None,
+            arp_probed: std::collections::HashSet::new(),
             pending_minimize: None,
         }
     }
@@ -517,11 +520,11 @@ impl App {
         }
     }
 
-    fn wake_button(&mut self, ui: &mut egui::Ui, host: &SavedHost, online: bool) {
+    fn wake_button(&mut self, ui: &mut egui::Ui, host: &SavedHost, online: bool, live_addr: Option<&str>) {
         let tip = match &host.wol_mac {
             Some(m) if !online => format!("Send Wake-on-LAN to {m} and connect automatically once awake.\nRight-click to edit MAC address."),
             Some(m) => format!("Send Wake-on-LAN to {m}\nRight-click to edit MAC address."),
-            None => "Set this computer's MAC address and send a Wake-on-LAN packet.".into(),
+            None => "Look up this computer's MAC address in the ARP cache (or enter it) and send a Wake-on-LAN packet.".into(),
         };
         let label = if !online { "Wake & Connect" } else { "Wake on LAN" };
         let resp = ui.button(label).on_hover_text(tip);
@@ -534,6 +537,14 @@ impl App {
         } else if resp.clicked() {
             if let Some(mac) = host.wol_mac.clone() {
                 self.start_wake(host, &mac, !online);
+            } else if let Some(mac) = live_addr
+                .or(host.last_address.as_deref())
+                .and_then(wol::lookup_arp_mac)
+            {
+                self.save_wol_mac(&host.mac_id, &mac, false);
+                let mut updated = host.clone();
+                updated.wol_mac = Some(mac.clone());
+                self.start_wake(&updated, &mac, !online);
             } else {
                 self.wol_edit = Some((host.mac_id.clone(), host.name.clone(), String::new()));
             }
@@ -612,24 +623,37 @@ impl App {
         egui::Grid::new("hosts").num_columns(4).spacing([16.0, 10.0]).striped(true).show(ui, |ui| {
             for f in &found {
                 let saved = self.saved_for(f);
+                let f_addr = f.address();
                 if let Some(s) = &saved {
                     shown.push(s.mac_id.clone());
+                    if s.wol_mac.is_none() && self.arp_probed.insert(s.mac_id.clone()) {
+                        if let Some(addr) = f_addr.clone().or_else(|| s.last_address.clone()) {
+                            let (mac_id, tx, wake) = (s.mac_id.clone(), self.tasks.0.clone(), self.wake.clone());
+                            std::thread::spawn(move || {
+                                if let Some(mac) = wol::lookup_arp_mac(&addr) {
+                                    let _ = tx.send(Task::LearnedMac(mac_id, mac));
+                                    wake();
+                                }
+                            });
+                        }
+                    }
                 }
-                ui.label(RichText::new(&f.name).strong());
+                let display_name = saved.as_ref().map(|s| s.name.as_str()).unwrap_or(&f.name);
+                ui.label(RichText::new(display_name).strong());
                 ui.label(match (&saved, f.door.as_deref()) {
                     (Some(_), _) => "Paired",
                     (None, None) => "Needs a newer Sill",
                     (None, Some("0")) => "Open",
                     _ => "Not paired",
                 });
-                let enabled = f.door.is_some() && f.address().is_some();
+                let enabled = f.door.is_some() && f_addr.is_some();
                 ui.horizontal(|ui| {
                     if ui.add_enabled(enabled, egui::Button::new(if saved.is_some() { "Connect" } else { "Pair…" })).clicked() {
-                        pick = Some(Target { name: f.name.clone(), addr: f.address().unwrap(), saved: saved.clone(),
+                        pick = Some(Target { name: display_name.to_string(), addr: f_addr.clone().unwrap(), saved: saved.clone(),
                                              pairing_required: f.pairing_required() });
                     }
                     if let Some(s) = &saved {
-                        self.wake_button(ui, s, true);
+                        self.wake_button(ui, s, true, f_addr.as_deref());
                     }
                 });
                 match &saved {
@@ -649,7 +673,7 @@ impl App {
                                                  pairing_required: true });
                         }
                     }
-                    self.wake_button(ui, h, false);
+                    self.wake_button(ui, h, false, None);
                 });
                 self.forget_button(ui, &h.mac_id);
                 ui.end_row();

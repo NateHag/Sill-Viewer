@@ -93,9 +93,7 @@ impl Browser {
                             fullname: fullname.clone(),
                         };
                         let mut l = list.lock().unwrap();
-                        l.retain(|x| x.fullname != fullname);
-                        l.push(f);
-                        l.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                        upsert_found(&mut l, f);
                         drop(l);
                         wake();
                     }
@@ -111,6 +109,15 @@ impl Browser {
         }).ok();
         Browser { found, _daemon: Some(daemon) }
     }
+}
+
+/// Insert or replace a discovered service, deduplicating by both `fullname` and recognition `tag`
+/// so a machine whose mDNS name briefly conflict-renames (e.g. `NATE2` -> `NATE2 (2)` after wake)
+/// never shows up twice with a stale port.
+fn upsert_found(list: &mut Vec<Found>, f: Found) {
+    list.retain(|x| x.fullname != f.fullname && !(f.tag.is_some() && x.tag == f.tag));
+    list.push(f);
+    list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
 }
 
 /// True when one of the addresses belongs to this computer.
@@ -187,5 +194,30 @@ mod tests {
         // Another computer's loopback address is not this computer.
         let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
         assert!(!super::is_this_computer([lo].iter()));
+    }
+
+    #[test]
+    fn deduplicates_conflict_renamed_host_by_tag() {
+        use super::{upsert_found, Found};
+        let ip: std::net::IpAddr = "192.168.1.164".parse().unwrap();
+        let mut list = Vec::new();
+        upsert_found(&mut list, Found {
+            fullname: "NATE2._sill._tcp.local.".into(),
+            name: "NATE2".into(),
+            addresses: vec![ip],
+            port: 50001,
+            door: Some("1".into()),
+            tag: Some("same-tag".into()),
+        });
+        upsert_found(&mut list, Found {
+            fullname: "NATE2 (2)._sill._tcp.local.".into(),
+            name: "NATE2 (2)".into(),
+            addresses: vec![ip],
+            port: 50002,
+            door: Some("1".into()),
+            tag: Some("same-tag".into()),
+        });
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].port, 50002);
     }
 }

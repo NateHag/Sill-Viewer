@@ -519,6 +519,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         );
                         match service::elevate_self(&args) {
                             Ok(()) => {
+                                disable_autostart();
                                 hide_qr_window();
                                 PostQuitMessage(0);
                             }
@@ -723,6 +724,18 @@ fn is_autostart_enabled() -> bool {
         let exists = RegQueryValueExW(hkey, PCWSTR(val.as_ptr()), None, None, None, None).is_ok();
         let _ = RegCloseKey(hkey);
         exists
+    }
+}
+
+fn disable_autostart() {
+    unsafe {
+        let sub = to_wide(RUN_KEY);
+        let val = to_wide(RUN_VALUE);
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), 0, KEY_WRITE, &mut hkey).is_ok() {
+            let _ = RegDeleteValueW(hkey, PCWSTR(val.as_ptr()));
+            let _ = RegCloseKey(hkey);
+        }
     }
 }
 

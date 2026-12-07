@@ -8,7 +8,9 @@
 use crate::display::MonitorInfo;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
+use windows::Win32::System::Power::{SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
@@ -180,10 +182,19 @@ struct SessionInput {
     scroll_y: f64,
 }
 
+/// Wake the display and reset Windows' unattended Wake-on-LAN sleep timer.
+pub fn wake_display() {
+    unsafe {
+        let _ = SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+    }
+}
+
 pub struct InputController {
     command_key: CommandKey,
     sessions: HashMap<u64, SessionInput>,
-    last_desktop_sync: Option<Instant>,
+    /// Per-thread timestamp of the last `attach_input_desktop()` call (`SetThreadDesktop` is per-thread).
+    last_desktop_sync: HashMap<ThreadId, Instant>,
+    last_wake_ping: Option<Instant>,
 }
 
 impl InputController {
@@ -191,21 +202,39 @@ impl InputController {
         Self {
             command_key,
             sessions: HashMap::new(),
-            last_desktop_sync: None,
+            last_desktop_sync: HashMap::new(),
+            last_wake_ping: None,
         }
     }
 
     /// Keep the calling (windowless) input thread attached to whichever desktop is currently active
     /// (`Default`, `Winlogon` lock screen, or UAC prompt).
     fn sync_desktop(&mut self, force: bool) {
+        let tid = std::thread::current().id();
         let due = force
             || self
                 .last_desktop_sync
+                .get(&tid)
                 .map(|t| t.elapsed() >= Duration::from_millis(150))
                 .unwrap_or(true);
         if due {
             let _ = crate::service::attach_input_desktop();
-            self.last_desktop_sync = Some(Instant::now());
+            self.last_desktop_sync.insert(tid, Instant::now());
+            if self.last_desktop_sync.len() > 32 {
+                self.last_desktop_sync
+                    .retain(|_, t| t.elapsed() < Duration::from_secs(60));
+            }
+        }
+    }
+
+    fn keep_awake(&mut self) {
+        let due = self
+            .last_wake_ping
+            .map(|t| t.elapsed() >= Duration::from_secs(5))
+            .unwrap_or(true);
+        if due {
+            wake_display();
+            self.last_wake_ping = Some(Instant::now());
         }
     }
 
@@ -246,6 +275,7 @@ impl InputController {
 
     pub fn handle(&mut self, sid: u64, ev: &Value, monitor: Option<&MonitorInfo>) {
         self.sync_desktop(false);
+        self.keep_awake();
         let Some(st) = self.sessions.get_mut(&sid) else { return };
 
         if let Some(p) = ev.get("pointer").and_then(|v| v.as_object()) {
