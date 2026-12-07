@@ -917,6 +917,12 @@ impl eframe::App for App {
             }
             self.tray_command(ctx, &cmd);
         }
+        #[cfg(target_os = "macos")]
+        {
+            let hide_chrome = matches!(&self.screen, Screen::Stream(live, _) if live.fullscreen)
+                && ctx.input(|i| i.viewport().fullscreen) == Some(true);
+            crate::macos::sync_fullscreen_chrome(hide_chrome);
+        }
         if self.tray.is_some() {
             let st = self.tray_state(ctx);
             if let Some(t) = self.tray.as_mut() {
@@ -1267,8 +1273,21 @@ fn bar(ctx: &egui::Context, ui: &mut egui::Ui, live: &mut Live, leave: &mut Opti
                 live.session.request_files();
                 live.note = Some(("Asking for the copied files…".into(), Instant::now()));
             }
-            // A Mac has its own full screen button (the green one), so no second one here.
-            if !cfg!(target_os = "macos") && ui.button("Full screen").on_hover_text("Ctrl+Alt+Shift+F leaves it").clicked() {
+            if live.fullscreen {
+                let tip = if cfg!(target_os = "macos") {
+                    "Exit full screen (Ctrl+Alt+Shift+F)"
+                } else {
+                    "Ctrl+Alt+Shift+F leaves full screen"
+                };
+                if ui.button("Exit full screen").on_hover_text(tip).clicked() {
+                    if live.match_screen {
+                        toggle_match(ctx, live);
+                    } else {
+                        live.fullscreen = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                    }
+                }
+            } else if !cfg!(target_os = "macos") && ui.button("Full screen").on_hover_text("Ctrl+Alt+Shift+F leaves it").clicked() {
                 live.fullscreen = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
             }
@@ -1283,6 +1302,11 @@ fn bar(ctx: &egui::Context, ui: &mut egui::Ui, live: &mut Live, leave: &mut Opti
 /// takes the pointer, so the window never sees it rest at the edge); and while it stays on the
 /// bar, above it, or one of the bar's menus is open.
 fn fullscreen_bar_wanted(ctx: &egui::Context, live: &mut Live) -> bool {
+    if !ctx.input(|i| i.focused) {
+        live.bar_shown = false;
+        live.bar_hold = None;
+        return false;
+    }
     let y = ctx.input(|i| i.pointer.hover_pos()).map(|p| p.y);
     let last_y = live.bar_last_y;
     if let Some(y) = y {
@@ -1295,7 +1319,13 @@ fn fullscreen_bar_wanted(ctx: &egui::Context, live: &mut Live) -> bool {
             live.bar_hold = None;
         }
     } else if y.is_none() && last_y <= TOP_EXIT {
-        live.bar_shown = true;
+        #[cfg(target_os = "macos")]
+        let os_bar_shown = crate::macos::fullscreen_bar_top() > 0.0;
+        #[cfg(not(target_os = "macos"))]
+        let os_bar_shown = true;
+        if os_bar_shown {
+            live.bar_shown = true;
+        }
     } else if y.is_some_and(|y| y <= 2.0) {
         let since = *live.bar_hold.get_or_insert_with(Instant::now);
         if since.elapsed() >= BAR_REVEAL {
