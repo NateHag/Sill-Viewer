@@ -62,13 +62,17 @@ public struct WindowList: Codable {
     public var clipboard: Int?
     /// Sill Desktop Host: 1 when this host takes and sends files (kinds 201–206). Nil from Sill.
     public var files: Int?
+    /// Sill Desktop Host: 1 when this host can stream system audio (kinds 207–208). Nil from Sill.
+    public var audio: Int?
+    /// Sill Desktop Host: primary Ethernet/Wi-Fi MAC address (AA:BB:CC:DD:EE:FF) for Wake-on-LAN.
+    public var wolMac: String?
 
     public init(macName: String, windows: [WindowInfo], active: StreamSource, launchID: String? = nil,
                 hostVersion: String? = nil, protocol: Int? = nil, gestures: Int? = nil, clipboard: Int? = nil,
-                files: Int? = nil) {
+                files: Int? = nil, audio: Int? = nil, wolMac: String? = nil) {
         self.macName = macName; self.windows = windows; self.active = active; self.launchID = launchID
         self.hostVersion = hostVersion; self.protocol = `protocol`; self.gestures = gestures
-        self.clipboard = clipboard; self.files = files
+        self.clipboard = clipboard; self.files = files; self.audio = audio; self.wolMac = wolMac
     }
 }
 

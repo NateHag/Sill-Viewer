@@ -83,6 +83,8 @@ public enum StreamMessageKind: UInt8 {
     case fileRequest = 204   // device → host, JSON {}: send me the files copied on the Mac (Finder's Copy)
     case fileStatus = 205    // host → device, JSON {text}: a note for the person ("Saved 3 files to …")
     case fileCancel = 206    // JSON {id}: that file stops; a half-written one is deleted
+    case audioData = 207     // host → device: sampleRate(u32 BE) + channels(u8) + bits(u8) + PCM i16 LE
+    case audioControl = 208  // device → host, JSON {enabled: Bool}: start or stop sending audioData
     case unknown = 255       // never sent: what parseHeader yields for a kind this build does not know
 }
 

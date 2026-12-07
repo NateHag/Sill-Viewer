@@ -1303,17 +1303,19 @@ fn handle_input(ctx: &egui::Context, live: &mut Live, rect: Rect, over: bool, le
     if over && live.cursor_in_video {
         ctx.set_cursor_icon(egui::CursorIcon::None);   // the host draws its own cursor into the video
     }
-    for (usage, down) in input::modifier_changes(&live.sent_mods, &mods) {
-        live.session.input(input::key(usage, down, &mods));
-    }
-    live.sent_mods = mods;
+    // Sync modifiers right before each event using that event's own snapshot of `modifiers`, then
+    // sync to the end-of-frame `mods` afterwards. Doing it upfront broke Shift+key typing (like ?)
+    // whenever Shift was released (or pressed+released) in the same frame as the key.
+    let mut last_was_key_down = false;
     for ev in events {
         match ev {
             egui::Event::PointerMoved(p) if over || !live.buttons_down.is_empty() => {
+                last_was_key_down = false;
                 live.last_pos = to_frac(p);
                 live.session.input(input::pointer("move", live.last_pos.0, live.last_pos.1));
             }
-            egui::Event::PointerButton { pos, button, pressed, .. } if over || !pressed => {
+            egui::Event::PointerButton { pos, button, pressed, modifiers } if over || !pressed => {
+                last_was_key_down = false;
                 let action = match (button, pressed) {
                     (egui::PointerButton::Primary, true) => "leftDown",
                     (egui::PointerButton::Primary, false) => "leftUp",
@@ -1325,11 +1327,14 @@ fn handle_input(ctx: &egui::Context, live: &mut Live, rect: Rect, over: bool, le
                 if !pressed && !live.buttons_down.contains(&down) {
                     continue;   // an up whose down was not ours (it started outside the video)
                 }
+                sync_mods(live, &modifiers);
                 live.last_pos = to_frac(pos);
                 live.session.input(input::pointer(action, live.last_pos.0, live.last_pos.1));
                 if pressed { live.buttons_down.push(down) } else { live.buttons_down.retain(|b| *b != down) }
             }
-            egui::Event::MouseWheel { unit, delta, .. } if over && rect.width() > 0.0 && rect.height() > 0.0 => {
+            egui::Event::MouseWheel { unit, delta, modifiers } if over && rect.width() > 0.0 && rect.height() > 0.0 => {
+                last_was_key_down = false;
+                sync_mods(live, &modifiers);
                 let px = match unit {
                     egui::MouseWheelUnit::Point => delta,
                     egui::MouseWheelUnit::Line => delta * 40.0,
@@ -1342,8 +1347,9 @@ fn handle_input(ctx: &egui::Context, live: &mut Live, rect: Rect, over: bool, le
                 live.session.input(input::scroll(live.last_pos.0, live.last_pos.1,
                                                  (px.x / rect.width()) as f64, (px.y / rect.height()) as f64));
             }
-            egui::Event::Key { key, physical_key, pressed, repeat, modifiers } => {
+            egui::Event::Key { key, physical_key, pressed, repeat: _, modifiers } => {
                 if pressed && key == egui::Key::F && modifiers.ctrl && modifiers.alt && modifiers.shift {
+                    last_was_key_down = true;
                     if live.match_screen {
                         toggle_match(ctx, live);
                     } else {
@@ -1352,31 +1358,73 @@ fn handle_input(ctx: &egui::Context, live: &mut Live, rect: Rect, over: bool, le
                     }
                     continue;
                 }
-                if repeat {
-                    continue;   // the host's own key repeat runs while the key is down
+                // Numpad '+' maps to physical_key = Some(Key::Plus) with shift = false; sending
+                // HID 0x2E without Shift would type '='. Let the companion Event::Text("+") send it.
+                if physical_key == Some(egui::Key::Plus) && !modifiers.shift && !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd {
+                    last_was_key_down = false;
+                    continue;
                 }
                 if let Some(u) = input::hid(physical_key.unwrap_or(key)) {
                     if pressed {
-                        if !live.keys_down.contains(&u) {
-                            live.keys_down.push(u);
+                        last_was_key_down = true;
+                        // Filter OS key-repeat by physical HID usage, NOT egui's `repeat` flag.
+                        // egui tracks `keys_down` by logical key (e.g. Questionmark on Shift+/ down,
+                        // Slash on / up if Shift lifted first), which leaves Questionmark/Colon/Pipe/Plus
+                        // stuck in egui's set and marks every future press as `repeat = true`.
+                        if live.keys_down.contains(&u) {
+                            continue;   // the host's own key repeat runs while the key is down
                         }
+                        live.keys_down.push(u);
                     } else {
+                        last_was_key_down = false;
                         live.keys_down.retain(|k| *k != u);
                     }
+                    sync_mods(live, &modifiers);
                     live.session.input(input::key(u, pressed, &modifiers));
+                } else {
+                    last_was_key_down = false;
                 }
             }
-            // The platform turned these shortcuts into clipboard events: send the keys they were.
-            egui::Event::Copy => tap(live, egui::Key::C, &mods),
-            egui::Event::Cut => tap(live, egui::Key::X, &mods),
-            egui::Event::Paste(text) => {
-                live.session.offer_clipboard(&text);   // the host gets the newest text before the keys
-                tap(live, egui::Key::V, &mods)
+            egui::Event::Text(text) => {
+                // Forward text events that had no preceding handled Event::Key (e.g. Numpad * / . / +,
+                // IntlBackslash, or IME-composed characters).
+                if !last_was_key_down && !text.is_empty() {
+                    live.session.input(input::text(&text));
+                    // Hosts release held modifiers when injecting literal text.
+                    live.sent_mods = Modifiers::NONE;
+                }
+                last_was_key_down = false;
             }
-            _ => {}
+            // The platform turned these shortcuts into clipboard events: send the keys they were.
+            egui::Event::Copy => {
+                last_was_key_down = false;
+                sync_mods(live, &mods);
+                tap(live, egui::Key::C, &mods);
+            }
+            egui::Event::Cut => {
+                last_was_key_down = false;
+                sync_mods(live, &mods);
+                tap(live, egui::Key::X, &mods);
+            }
+            egui::Event::Paste(text) => {
+                last_was_key_down = false;
+                sync_mods(live, &mods);
+                live.session.offer_clipboard(&text);   // the host gets the newest text before the keys
+                tap(live, egui::Key::V, &mods);
+            }
+            _ => {
+                last_was_key_down = false;
+            }
         }
     }
+    sync_mods(live, &mods);
     let _ = leave;
+}
+
+fn sync_mods(live: &mut Live, target: &Modifiers) {
+    for msg in input::apply_modifiers(&mut live.sent_mods, target) {
+        live.session.input(msg);
+    }
 }
 
 fn tap(live: &Live, key: egui::Key, mods: &Modifiers) {
@@ -1391,10 +1439,7 @@ fn release_all(live: &mut Live) {
     for u in std::mem::take(&mut live.keys_down) {
         live.session.input(input::key(u, false, &none));
     }
-    for (usage, down) in input::modifier_changes(&live.sent_mods, &none) {
-        live.session.input(input::key(usage, down, &none));
-    }
-    live.sent_mods = none;
+    sync_mods(live, &none);
     for b in std::mem::take(&mut live.buttons_down) {
         live.session.input(input::pointer(&b.replace("Down", "Up"), live.last_pos.0, live.last_pos.1));
     }

@@ -1714,4 +1714,18 @@ extension StreamServer {
     func pendingBytes(of connection: NWConnection) -> Int? {
         queue.sync { clients[ObjectIdentifier(connection)]?.pendingBytes }
     }
+
+    /// Best-effort audio packet send: skips connections with a deep backlog so audio never delays video.
+    func sendAudio(_ message: StreamMessage, to connections: [NWConnection], maxPending: Int = 256 * 1024) {
+        let ids = connections.map { ObjectIdentifier($0) }
+        let data = message.serialized()
+        queue.async { [self] in
+            for id in ids {
+                guard let client = clients[id],
+                      client.connection.state == .ready,
+                      client.pendingBytes < maxPending else { continue }
+                send(data, to: client)
+            }
+        }
+    }
 }

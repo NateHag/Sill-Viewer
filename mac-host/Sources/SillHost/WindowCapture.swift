@@ -7,7 +7,9 @@ import CoreMedia
 final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private let queue = DispatchQueue(label: "sill.capture", qos: .userInteractive)
+    private let audioQueue = DispatchQueue(label: "sill.audio", qos: .userInteractive)
     var onFrame: ((CVPixelBuffer, CMTime) -> Void)?
+    var onAudio: ((CMSampleBuffer) -> Void)?
     /// The stream ended on its own (window closed, permission revoked). Called on an SCK thread.
     var onStopped: ((Error) -> Void)?
 
@@ -30,6 +32,13 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         config.queueDepth = 5   // headroom: a wedged encoder may keep one buffer forever
         config.showsCursor = showsCursor
         config.colorSpaceName = CGColorSpace.sRGB
+        let wantAudio = onAudio != nil
+        if wantAudio {
+            config.capturesAudio = true
+            config.excludesCurrentProcessAudio = true
+            config.sampleRate = 48_000
+            config.channelCount = 2
+        }
         if let sourceRect {
             config.sourceRect = sourceRect
             config.ignoreShadowsDisplay = true                 // the crop is the window's frame; its shadow would be clipped anyway
@@ -38,6 +47,9 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        if wantAudio {
+            try? stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+        }
         // Register before starting: a stop error that arrives during start must not be swallowed
         // by the identity check in didStopWithError.
         self.stream = stream
@@ -61,12 +73,17 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let stream else { return }
         self.stream = nil
         try? await stream.stopCapture()
-        // stopCapture returning does not mean the sample-handler queue has drained. Wait for it,
-        // so no late frame reaches the next encoder at the old size.
+        // stopCapture returning does not mean the sample-handler queues have drained. Wait for them,
+        // so no late frame or audio packet reaches the next encoder at the old size.
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in queue.async { c.resume() } }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in audioQueue.async { c.resume() } }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        if type == .audio {
+            onAudio?(sampleBuffer)
+            return
+        }
         guard type == .screen else { return }
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let statusRaw = attachments.first?[.status] as? Int,

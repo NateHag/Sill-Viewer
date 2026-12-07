@@ -271,6 +271,8 @@ package final class StreamCoordinator {
     let clipboard: HostClipboard
     /// Sill Desktop Host: files both ways with Sill Viewer (kinds 201–206, HostFiles).
     let files: HostFiles
+    /// Sill Desktop Host: system audio streaming to Sill Viewer (kinds 207–208, HostAudio).
+    let audio: HostAudio
     /// TEST ONLY. `SILL_TEST_MENU_PID=<pid>` on a --synthetic host: the test pattern's menus are that
     /// process's (the gates' fixture, Scripts/menufixture.swift), read and pressed through the same
     /// code, never activated (the Desktop's rule). Nil otherwise; `testMenuLine` is what `start`
@@ -333,6 +335,7 @@ package final class StreamCoordinator {
         // A synthetic host shares a pasteboard of its own, never this Mac's clipboard.
         clipboard = HostClipboard(server: server, enabled: config.shareClipboard, launchID: launch, synthetic: synthetic)
         files = HostFiles(server: server)
+        audio = HostAudio(server: server)
         let hook = Self.testMenuHook(synthetic: synthetic)
         testMenuPID = hook.pid
         testMenuLine = hook.line
@@ -426,6 +429,7 @@ package final class StreamCoordinator {
                 self.menus.clientLeft(connection)
                 self.clipboard.clientLeft(connection)
                 self.files.clientLeft(connection)
+                self.audio.clientLeft(connection)
                 self.releaseKeys(of: id)
                 self.status.update { $0.devices.removeAll { $0.id == id } }
                 // The last device at home left devices away behind: the away quality, at once.
@@ -471,9 +475,14 @@ package final class StreamCoordinator {
         // Sill Desktop Host: file messages go straight to HostFiles, in order, off the main actor
         // (a file's pieces must be written in the order they came).
         let files = self.files
+        let audio = self.audio
         server.onMessage = { [weak self] message, connection in
             if HostFiles.handles(message.kind) {
                 files.received(message, from: connection)
+                return
+            }
+            if HostAudio.handles(message.kind) {
+                audio.received(message, from: connection)
                 return
             }
             Task { @MainActor in await self?.handle(message, from: connection) }
@@ -1292,7 +1301,7 @@ package final class StreamCoordinator {
 
         await capture.stop()
         await syntheticCapture.stop()
-        capture.onFrame = nil; syntheticCapture.onFrame = nil   // both queues drained: let the old encoder go
+        capture.onFrame = nil; capture.onAudio = nil; syntheticCapture.onFrame = nil   // queues drained: let the old encoder go
         rectCache = nil
         // Input held for the old source must not replay into the new one, but what acts on the whole
         // Mac still goes, in order: a gesture's chord held behind it, and the up of a key or a button
@@ -1536,7 +1545,9 @@ package final class StreamCoordinator {
             server.broadcast(StreamMessage(kind: .frame, timestamp: now, isKeyframe: isKey, payload: data))
         }
         if let filter {
+            let audio = self.audio
             capture.onFrame = { pixelBuffer, pts in enc.encode(pixelBuffer, pts: pts) }
+            capture.onAudio = { sampleBuffer in audio.send(sampleBuffer: sampleBuffer) }
             try await capture.start(filter: filter, width: width, height: height, fps: fps, showsCursor: false, sourceRect: sourceRect)
         } else {
             syntheticCapture.onFrame = { pixelBuffer, pts in enc.encode(pixelBuffer, pts: pts) }
@@ -2390,7 +2401,9 @@ package final class StreamCoordinator {
                       payload: Wire.encode(WindowList(macName: macName, windows: catalog.infos, active: active, launchID: launchID,
                                                       hostVersion: hostVersion, protocol: SillProtocol.current,
                                                       gestures: TrackpadGesture.generation, clipboard: clipboard.advertised,
-                                                      files: synthetic ? nil : 1)))
+                                                      files: synthetic ? nil : 1,
+                                                      audio: synthetic ? nil : 1,
+                                                      wolMac: HostWake.primaryMAC())))
     }
 
     private func broadcastList() { server.broadcast(listMessage()) }

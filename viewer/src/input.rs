@@ -71,6 +71,10 @@ pub fn key(usage: u32, down: bool, m: &Modifiers) -> Value {
     json!({"key": {"hidUsage": usage, "down": down, "modifiers": flags(m)}})
 }
 
+pub fn text(s: &str) -> Value {
+    json!({"text": {"_0": s}})
+}
+
 pub fn pointer(action: &str, x: f64, y: f64) -> Value {
     json!({"pointer": {"_0": action, "x": x, "y": y}})
 }
@@ -93,4 +97,64 @@ pub fn modifier_changes(old: &Modifiers, new: &Modifiers) -> Vec<(u32, bool)> {
         }
     }
     out
+}
+
+/// Advance `sent` to `target` one modifier key at a time, returning the key events to send so each
+/// modifier event carries the exact post-transition flags.
+pub fn apply_modifiers(sent: &mut Modifiers, target: &Modifiers) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (usage, down) in modifier_changes(sent, target) {
+        match usage {
+            HID_SHIFT => sent.shift = down,
+            HID_CTRL => sent.ctrl = down,
+            HID_ALT => sent.alt = down,
+            HID_CMD => sent.mac_cmd = down,
+            _ => {}
+        }
+        out.push(key(usage, down, sent));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_and_punctuation_hid_mappings() {
+        assert_eq!(hid(Key::Slash), Some(0x38));
+        assert_eq!(hid(Key::Questionmark), Some(0x38));
+        assert_eq!(hid(Key::Semicolon), Some(0x33));
+        assert_eq!(hid(Key::Colon), Some(0x33));
+        assert_eq!(hid(Key::Backslash), Some(0x31));
+        assert_eq!(hid(Key::Pipe), Some(0x31));
+        assert_eq!(hid(Key::Equals), Some(0x2E));
+        assert_eq!(hid(Key::Plus), Some(0x2E));
+    }
+
+    #[test]
+    fn apply_modifiers_updates_incrementally() {
+        let mut sent = Modifiers::NONE;
+        let both = Modifiers { shift: true, ctrl: true, ..Modifiers::NONE };
+        let down = apply_modifiers(&mut sent, &both);
+        assert_eq!(down.len(), 2);
+        assert_eq!(down[0]["key"]["hidUsage"], HID_SHIFT);
+        assert_eq!(down[0]["key"]["down"], true);
+        assert_eq!(down[0]["key"]["modifiers"], 0x20000);
+        assert_eq!(down[1]["key"]["hidUsage"], HID_CTRL);
+        assert_eq!(down[1]["key"]["down"], true);
+        assert_eq!(down[1]["key"]["modifiers"], 0x60000);
+        assert_eq!(sent.shift, true);
+        assert_eq!(sent.ctrl, true);
+
+        let up = apply_modifiers(&mut sent, &Modifiers::NONE);
+        assert_eq!(up.len(), 2);
+        assert_eq!(up[0]["key"]["hidUsage"], HID_SHIFT);
+        assert_eq!(up[0]["key"]["down"], false);
+        assert_eq!(up[0]["key"]["modifiers"], 0x40000);
+        assert_eq!(up[1]["key"]["hidUsage"], HID_CTRL);
+        assert_eq!(up[1]["key"]["down"], false);
+        assert_eq!(up[1]["key"]["modifiers"], 0);
+        assert_eq!(sent, Modifiers::NONE);
+    }
 }

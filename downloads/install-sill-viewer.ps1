@@ -15,9 +15,21 @@ $Repo = "NateHag/Sill-Viewer"
 $Dir = Join-Path $env:LOCALAPPDATA "Programs\SillViewer"
 $State = Join-Path $Dir "installed-commit.txt"
 $Self = Join-Path $Dir "update.ps1"
+$Launcher = Join-Path $Dir "update.vbs"
 $Log = Join-Path $Dir "update.log"
 $Task = "Sill Viewer Update"
 $Exe = Join-Path $Dir "Sill Viewer.exe"
+
+function Ensure-UpdateTask {
+    New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+    # Launch PowerShell via wscript.exe (GUI subsystem) with SW_HIDE (0) so Task Scheduler never
+    # pops up or flashes a terminal window on the hourly check.
+    $psCmd = "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Self`" -Update"
+    $vbs = "CreateObject(`"WScript.Shell`").Run `"$($psCmd.Replace('"', '""'))`", 0, False"
+    Set-Content -Path $Launcher -Value $vbs -Encoding ASCII
+    $cmd = "wscript.exe //B //Nologo `"$Launcher`""
+    schtasks /Create /TN $Task /SC HOURLY /TR $cmd /F | Out-Null
+}
 
 function Say($text) {
     $line = "{0} {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $text
@@ -28,6 +40,7 @@ function Say($text) {
 
 if ($Uninstall) {
     schtasks /Delete /TN $Task /F 2>$null | Out-Null
+    Remove-Item -Force -ErrorAction SilentlyContinue $Launcher
     Write-Host "The hourly update check is off. The viewer stays in $Dir."
     exit 0
 }
@@ -83,8 +96,7 @@ try {
 if (-not $Update) {
     # This script, kept next to the viewer, is what the hourly task runs.
     if ($PSCommandPath -and ($PSCommandPath -ne $Self)) { Copy-Item -Path $PSCommandPath -Destination $Self -Force }
-    $cmd = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Self`" -Update"
-    schtasks /Create /TN $Task /SC HOURLY /TR $cmd /F | Out-Null
+    Ensure-UpdateTask
     $menu = Join-Path ([Environment]::GetFolderPath("Programs")) "Sill Viewer.lnk"
     $sh = New-Object -ComObject WScript.Shell
     $lnk = $sh.CreateShortcut($menu)
@@ -93,8 +105,9 @@ if (-not $Update) {
     $lnk.Save()
     Write-Host "Installed in $Dir. 'Sill Viewer' is in the Start menu. Updates are checked every hour."
 } else {
-    # Keep the task's copy of this script current.
+    # Keep the task's copy of this script current and migrate existing installs to the hidden VBS launcher.
     try {
+        if (-not (Test-Path $Launcher)) { Ensure-UpdateTask }
         $s = Join-Path $env:TEMP "sill-update-new.ps1"
         Invoke-WebRequest -UseBasicParsing -OutFile $s -Uri "https://raw.githubusercontent.com/$Repo/$sha/downloads/install-sill-viewer.ps1"
         if ((Get-Item $s).Length -gt 1000) { Move-Item -Force $s $Self }
