@@ -13,7 +13,7 @@ x509-parser = "0.16"
 if-addrs = "0.13"
 arboard = { version = "3", default-features = false }
 mdns-sd = "0.21"
-ffmpeg-next = "9.0"
+ffmpeg-next = { version = "9.0", default-features = false, features = ["codec", "format"] }
 sha2 = "0.10"
 hmac = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
