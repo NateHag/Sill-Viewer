@@ -150,6 +150,8 @@ pub struct App {
     /// `texture.destroy()` on freed textures before `Queue::submit()`, so dropping a newly
     /// uploaded or drawn `TextureHandle` in the same frame panics wgpu validation.
     remote_cursor_tex: Option<egui::TextureHandle>,
+    /// Last time the tray menu / machine switcher list was refreshed during streaming.
+    last_chrome_sync: Instant,
 }
 
 impl App {
@@ -190,6 +192,7 @@ impl App {
             arp_probed: std::collections::HashSet::new(),
             pending_minimize: None,
             remote_cursor_tex: None,
+            last_chrome_sync: Instant::now() - Duration::from_secs(1),
         }
     }
 
@@ -830,11 +833,15 @@ impl eframe::App for App {
         for c in commands {
             self.tray_command(ctx, &c);
         }
-        let machines = self.machines();
-        if let Screen::Stream(live, _) = &mut self.screen {
-            let fp = live.session.host_fp;
-            live.machines = machines.into_iter()
-                .map(|(id, name, online, hfp)| (id, name, online, hfp == Some(fp))).collect();
+        let chrome_due = !matches!(self.screen, Screen::Stream(_, _))
+            || self.last_chrome_sync.elapsed() >= Duration::from_millis(500);
+        if chrome_due {
+            let machines = self.machines();
+            if let Screen::Stream(live, _) = &mut self.screen {
+                let fp = live.session.host_fp;
+                live.machines = machines.into_iter()
+                    .map(|(id, name, online, hfp)| (id, name, online, hfp == Some(fp))).collect();
+            }
         }
         let screen = std::mem::replace(&mut self.screen, Screen::Home { status: String::new() });
         self.screen = match screen {
@@ -928,11 +935,14 @@ impl eframe::App for App {
                 && ctx.input(|i| i.viewport().fullscreen) == Some(true);
             crate::macos::sync_fullscreen_chrome(hide_chrome);
         }
-        if self.tray.is_some() {
-            let st = self.tray_state(ctx);
-            if let Some(t) = self.tray.as_mut() {
-                t.update(st);
+        if chrome_due {
+            if self.tray.is_some() {
+                let st = self.tray_state(ctx);
+                if let Some(t) = self.tray.as_mut() {
+                    t.update(st);
+                }
             }
+            self.last_chrome_sync = Instant::now();
         }
     }
 }
@@ -1373,15 +1383,23 @@ fn handle_input(ctx: &egui::Context, live: &mut Live, rect: Rect, over: bool, le
     // sync to the end-of-frame `mods` afterwards. Doing it upfront broke Shift+key typing (like ?)
     // whenever Shift was released (or pressed+released) in the same frame as the key.
     let mut last_was_key_down = false;
+    let mut pending_move: Option<(f64, f64)> = None;
+    let flush_move = |live: &mut Live, pm: &mut Option<(f64, f64)>| {
+        if let Some((x, y)) = pm.take() {
+            live.last_pos = (x, y);
+            live.session.input(input::pointer("move", x, y));
+        }
+    };
     for ev in events {
         match ev {
             egui::Event::PointerMoved(p) if over || !live.buttons_down.is_empty() => {
                 last_was_key_down = false;
-                live.last_pos = to_frac(p);
-                live.session.input(input::pointer("move", live.last_pos.0, live.last_pos.1));
+                // Coalesce consecutive pointer moves within one UI frame to avoid flooding TLS.
+                pending_move = Some(to_frac(p));
             }
             egui::Event::PointerButton { pos, button, pressed, modifiers } if over || !pressed => {
                 last_was_key_down = false;
+                pending_move = None;
                 let action = match (button, pressed) {
                     (egui::PointerButton::Primary, true) => "leftDown",
                     (egui::PointerButton::Primary, false) => "leftUp",
@@ -1400,6 +1418,7 @@ fn handle_input(ctx: &egui::Context, live: &mut Live, rect: Rect, over: bool, le
             }
             egui::Event::MouseWheel { unit, delta, modifiers } if over && rect.width() > 0.0 && rect.height() > 0.0 => {
                 last_was_key_down = false;
+                flush_move(live, &mut pending_move);
                 sync_mods(live, &modifiers);
                 let px = match unit {
                     egui::MouseWheelUnit::Point => delta,
@@ -1414,6 +1433,7 @@ fn handle_input(ctx: &egui::Context, live: &mut Live, rect: Rect, over: bool, le
                                                  (px.x / rect.width()) as f64, (px.y / rect.height()) as f64));
             }
             egui::Event::Key { key, physical_key, pressed, repeat: _, modifiers } => {
+                flush_move(live, &mut pending_move);
                 if pressed && key == egui::Key::F && modifiers.ctrl && modifiers.alt && modifiers.shift {
                     last_was_key_down = true;
                     if live.match_screen {
@@ -1452,6 +1472,7 @@ fn handle_input(ctx: &egui::Context, live: &mut Live, rect: Rect, over: bool, le
                 }
             }
             egui::Event::Text(text) => {
+                flush_move(live, &mut pending_move);
                 // Forward text events that had no preceding handled Event::Key (e.g. Numpad * / . / +,
                 // IntlBackslash, or IME-composed characters).
                 if !last_was_key_down && !text.is_empty() {
@@ -1464,16 +1485,19 @@ fn handle_input(ctx: &egui::Context, live: &mut Live, rect: Rect, over: bool, le
             // The platform turned these shortcuts into clipboard events: send the keys they were.
             egui::Event::Copy => {
                 last_was_key_down = false;
+                flush_move(live, &mut pending_move);
                 sync_mods(live, &mods);
                 tap(live, egui::Key::C, &mods);
             }
             egui::Event::Cut => {
                 last_was_key_down = false;
+                flush_move(live, &mut pending_move);
                 sync_mods(live, &mods);
                 tap(live, egui::Key::X, &mods);
             }
             egui::Event::Paste(text) => {
                 last_was_key_down = false;
+                flush_move(live, &mut pending_move);
                 sync_mods(live, &mods);
                 live.session.offer_clipboard(&text);   // the host gets the newest text before the keys
                 tap(live, egui::Key::V, &mods);
@@ -1483,6 +1507,7 @@ fn handle_input(ctx: &egui::Context, live: &mut Live, rect: Rect, over: bool, le
             }
         }
     }
+    flush_move(live, &mut pending_move);
     sync_mods(live, &mods);
     let _ = leave;
 }

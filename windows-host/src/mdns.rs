@@ -205,8 +205,10 @@ impl Advertiser {
     }
 
     pub fn stop(&mut self) {
-        if let (Some(daemon), Some(fullname)) = (self.daemon.take(), self.fullname.take()) {
-            let _ = daemon.unregister(&fullname);
+        if let Some(daemon) = self.daemon.take() {
+            if let Some(fullname) = self.fullname.take() {
+                let _ = daemon.unregister(&fullname);
+            }
             let _ = daemon.shutdown();
         }
     }

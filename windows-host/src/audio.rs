@@ -33,9 +33,7 @@ impl AudioCapture {
         let thread = std::thread::Builder::new()
             .name("wasapi-audio".into())
             .spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
+                let co_init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
                 while !stop_t.load(Ordering::Relaxed) {
                     if let Err(e) = capture_loop(&stop_t, &on_packet) {
                         if !stop_t.load(Ordering::Relaxed) {
@@ -49,8 +47,10 @@ impl AudioCapture {
                         }
                     }
                 }
-                unsafe {
-                    CoUninitialize();
+                if co_init {
+                    unsafe {
+                        CoUninitialize();
+                    }
                 }
             })
             .ok();

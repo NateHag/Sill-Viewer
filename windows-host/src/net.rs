@@ -222,6 +222,14 @@ impl Session {
         }
         if key {
             q.waiting_key = false;
+            // Drop any unsent older video frames so keyframes never queue behind stale video.
+            if q.pending_frames > 0 {
+                let before = q.items.len();
+                q.items.retain(|(_, kind)| *kind != OutKind::Frame);
+                let dropped = before - q.items.len();
+                q.pending_frames = q.pending_frames.saturating_sub(dropped);
+                q.withheld += dropped as u64;
+            }
             if let Some(p) = params_msg {
                 q.items.push_back((p.clone(), OutKind::Control));
             }

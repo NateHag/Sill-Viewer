@@ -32,11 +32,12 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Media::MediaFoundation::{
     ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator,
-    IMFMediaType, IMFSample, IMFTransform, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown,
-    MFStartup, MFTEnumEx, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    METransformHaveOutput, METransformNeedInput, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+    IMFMediaType, IMFSample, IMFShutdown, IMFTransform, MFCreateAttributes,
+    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFTEnum2, MFTEnumEx,
+    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive, METransformHaveOutput,
+    METransformNeedInput, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG,
+    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT,
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
@@ -179,25 +180,48 @@ impl Drop for PipelineHandle {
     }
 }
 
-struct ComMfGuard;
+struct ComMfGuard {
+    co_initialized: bool,
+}
 impl ComMfGuard {
     fn init() -> Result<Self, String> {
+        const RPC_E_CHANGED_MODE: i32 = 0x80010106u32 as i32;
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            if hr.is_err() && hr.0 != 0x80010106u32 as i32 {
+            let co_initialized = if hr.is_ok() {
+                true
+            } else if hr.0 == RPC_E_CHANGED_MODE {
+                false
+            } else {
                 return Err(format!("CoInitializeEx failed: {hr:?}"));
+            };
+            if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
+                if co_initialized {
+                    CoUninitialize();
+                }
+                return Err(format!("MFStartup failed: {e}"));
             }
-            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
-                .map_err(|e| format!("MFStartup failed: {e}"))?;
+            Ok(Self { co_initialized })
         }
-        Ok(Self)
     }
 }
 impl Drop for ComMfGuard {
     fn drop(&mut self) {
         unsafe {
             let _ = MFShutdown();
-            CoUninitialize();
+            if self.co_initialized {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+struct D3D11FlushGuard(ID3D11DeviceContext);
+impl Drop for D3D11FlushGuard {
+    fn drop(&mut self) {
+        unsafe {
+            self.0.ClearState();
+            self.0.Flush();
         }
     }
 }
@@ -209,6 +233,8 @@ struct CursorOverlay {
     visible: bool,
     x: i32,
     y: i32,
+    staging: Option<(u32, u32, ID3D11Texture2D)>,
+    patch: Vec<u8>,
 }
 
 impl CursorOverlay {
@@ -240,9 +266,9 @@ impl CursorOverlay {
         }
     }
 
-    /// Composite the hardware cursor patch onto `dst_bgra` (copied from `src_bgra`) using a tiny staging buffer.
+    /// Composite the hardware cursor patch onto `dst_bgra` (copied from `src_bgra`) using a cached staging buffer.
     fn draw_onto(
-        &self,
+        &mut self,
         device: &ID3D11Device,
         ctx: &ID3D11DeviceContext,
         src_bgra: &ID3D11Texture2D,
@@ -276,25 +302,36 @@ impl CursorOverlay {
             return;
         }
 
-        let stage_desc = D3D11_TEXTURE2D_DESC {
-            Width: rw,
-            Height: rh,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
+        let need_new_stage = match &self.staging {
+            Some((sw, sh, _)) => *sw < rw || *sh < rh,
+            None => true,
         };
-        let mut stage: Option<ID3D11Texture2D> = None;
-        unsafe {
-            if device.CreateTexture2D(&stage_desc, None, Some(&mut stage)).is_err() {
-                return;
+        if need_new_stage {
+            let alloc_w = rw.max(64).min(256);
+            let alloc_h = rh.max(64).min(256);
+            let stage_desc = D3D11_TEXTURE2D_DESC {
+                Width: alloc_w,
+                Height: alloc_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut stage: Option<ID3D11Texture2D> = None;
+            unsafe {
+                if device.CreateTexture2D(&stage_desc, None, Some(&mut stage)).is_err() {
+                    return;
+                }
             }
+            self.staging = stage.map(|t| (alloc_w, alloc_h, t));
         }
-        let stage = stage.unwrap();
+        let Some((_, _, ref stage)) = self.staging else {
+            return;
+        };
         let src_box = D3D11_BOX {
             left: left as u32,
             top: top as u32,
@@ -304,12 +341,14 @@ impl CursorOverlay {
             back: 1,
         };
         unsafe {
-            ctx.CopySubresourceRegion(&stage, 0, 0, 0, 0, src_bgra, 0, Some(&src_box));
+            ctx.CopySubresourceRegion(stage, 0, 0, 0, 0, src_bgra, 0, Some(&src_box));
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            if ctx.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).is_err() {
+            if ctx.Map(stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).is_err() {
                 return;
             }
-            let mut patch = vec![0u8; (rw * rh * 4) as usize];
+            let patch_len = (rw * rh * 4) as usize;
+            self.patch.resize(patch_len, 0);
+            let patch = &mut self.patch[..patch_len];
             let src_ptr = mapped.pData as *const u8;
             for row in 0..rh as usize {
                 let s = std::slice::from_raw_parts(
@@ -318,7 +357,7 @@ impl CursorOverlay {
                 );
                 patch[row * (rw * 4) as usize..(row + 1) * (rw * 4) as usize].copy_from_slice(s);
             }
-            ctx.Unmap(&stage, 0);
+            ctx.Unmap(stage, 0);
 
             let pitch = self.shape_info.Pitch as usize;
             let ty = self.shape_info.Type;
@@ -404,6 +443,7 @@ struct BgraToNv12 {
     dst_w: u32,
     dst_h: u32,
     nv12_ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    input_views: Vec<(usize, ID3D11VideoProcessorInputView)>,
     staging_nv12: Option<ID3D11Texture2D>,
     ring_idx: usize,
 }
@@ -488,13 +528,18 @@ impl BgraToNv12 {
                 dst_w,
                 dst_h,
                 nv12_ring,
+                input_views: Vec::with_capacity(2),
                 staging_nv12: None,
                 ring_idx: 0,
             })
         }
     }
 
-    fn convert(&mut self, src_bgra: &ID3D11Texture2D) -> Result<ID3D11Texture2D, String> {
+    fn input_view_for(&mut self, src_bgra: &ID3D11Texture2D) -> Result<ID3D11VideoProcessorInputView, String> {
+        let key = src_bgra.as_raw() as usize;
+        if let Some((_, piv)) = self.input_views.iter().find(|(k, _)| *k == key) {
+            return Ok(piv.clone());
+        }
         unsafe {
             let piv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,
@@ -511,25 +556,38 @@ impl BgraToNv12 {
                 .CreateVideoProcessorInputView(src_bgra, &self.venum, &piv_desc, Some(&mut piv))
                 .map_err(|e| format!("CreateVideoProcessorInputView: {e}"))?;
             let piv = piv.unwrap();
+            if self.input_views.len() >= 4 {
+                self.input_views.remove(0);
+            }
+            self.input_views.push((key, piv.clone()));
+            Ok(piv)
+        }
+    }
+
+    fn convert(&mut self, src_bgra: &ID3D11Texture2D) -> Result<ID3D11Texture2D, String> {
+        unsafe {
+            let piv = self.input_view_for(src_bgra)?;
 
             let (tex, pov) = &self.nv12_ring[self.ring_idx];
             self.ring_idx = (self.ring_idx + 1) % self.nv12_ring.len();
 
-            let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 OutputIndex: 0,
                 InputFrameOrField: 0,
                 PastFrames: 0,
                 FutureFrames: 0,
                 ppPastSurfaces: std::ptr::null_mut(),
-                pInputSurface: std::mem::ManuallyDrop::new(Some(piv.clone())),
+                pInputSurface: std::mem::ManuallyDrop::new(Some(piv)),
                 ppFutureSurfaces: std::ptr::null_mut(),
                 ppPastSurfacesRight: std::ptr::null_mut(),
                 pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
                 ppFutureSurfacesRight: std::ptr::null_mut(),
-            };
-            let res = self.vctx.VideoProcessorBlt(&self.vproc, pov, 0, &[stream]);
-            drop(piv);
+            }];
+            let res = self.vctx.VideoProcessorBlt(&self.vproc, pov, 0, &streams);
+            // Always unwrap ManuallyDrop so the COM refcount on pInputSurface is released.
+            let _ = std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface);
+            let _ = std::mem::ManuallyDrop::take(&mut streams[0].pInputSurfaceRight);
             res.map_err(|e| format!("VideoProcessorBlt: {e}"))?;
             Ok(tex.clone())
         }
@@ -588,11 +646,86 @@ impl BgraToNv12 {
     }
 }
 
-struct HevcEncoder {
-    mft: IMFTransform,
+impl Drop for BgraToNv12 {
+    fn drop(&mut self) {
+        self.input_views.clear();
+        self.staging_nv12 = None;
+        self.nv12_ring.clear();
+    }
+}
+
+/// RAII wrapper around an activated Media Foundation MFT.
+/// Guarantees deterministic COM/D3D11/MF shutdown (`NOTIFY_END_OF_STREAM`, `COMMAND_FLUSH`,
+/// `SET_D3D_MANAGER(0)`, `IMFShutdown::Shutdown`, and `IMFActivate::ShutdownObject`) on both
+/// setup error paths and normal encoder drop so hardware encoder sessions, threads, handles,
+/// and VRAM are never leaked.
+struct ActivatedMft {
+    activate: IMFActivate,
+    mft: Option<IMFTransform>,
     events: Option<IMFMediaEventGenerator>,
     codec_api: Option<ICodecAPI>,
-    _dxgi_mgr: Option<IMFDXGIDeviceManager>,
+    dxgi_mgr: Option<IMFDXGIDeviceManager>,
+    streaming_started: bool,
+    d3d_manager_set: bool,
+}
+
+impl ActivatedMft {
+    fn open(activate: IMFActivate) -> Result<Self, String> {
+        let mft: IMFTransform = unsafe {
+            activate
+                .ActivateObject()
+                .map_err(|e| format!("ActivateObject: {e}"))?
+        };
+        Ok(Self {
+            activate,
+            mft: Some(mft),
+            events: None,
+            codec_api: None,
+            dxgi_mgr: None,
+            streaming_started: false,
+            d3d_manager_set: false,
+        })
+    }
+
+    fn mft(&self) -> &IMFTransform {
+        self.mft.as_ref().expect("ActivatedMft already shut down")
+    }
+}
+
+impl Drop for ActivatedMft {
+    fn drop(&mut self) {
+        unsafe {
+            // Release secondary interfaces before shutting down the MFT itself.
+            self.events = None;
+            self.codec_api = None;
+            if let Some(mft) = self.mft.take() {
+                if self.streaming_started {
+                    let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                    let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                }
+                if self.d3d_manager_set {
+                    let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+                }
+                if let Ok(sd) = mft.cast::<IMFShutdown>() {
+                    let _ = sd.Shutdown();
+                }
+                drop(mft);
+            }
+            self.dxgi_mgr = None;
+            let _ = self.activate.ShutdownObject();
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AsyncEvent {
+    None,
+    Other,
+    HaveOutput,
+}
+
+struct HevcEncoder {
+    active: ActivatedMft,
     pub use_dxgi_input: bool,
     pub name: String,
     pub software: bool,
@@ -607,14 +740,111 @@ struct HevcEncoder {
     sample_index: i64,
 }
 
-fn vendor_matches_mft(vendor_id: u32, mft_name: &str) -> bool {
+fn mft_vendor_id(mft_name: &str) -> Option<u32> {
     let n = mft_name.to_lowercase();
-    match vendor_id {
-        0x10DE => n.contains("nvidia") || n.contains("nvenc"),
-        0x1002 => n.contains("amd"),
-        0x8086 => n.contains("intel") || n.contains("qsv"),
-        _ => false,
+    if n.contains("nvidia") || n.contains("nvenc") {
+        Some(0x10DE)
+    } else if n.contains("amd") {
+        Some(0x1002)
+    } else if n.contains("intel") || n.contains("qsv") {
+        Some(0x8086)
+    } else {
+        None
     }
+}
+
+/// Decide whether a hardware MFT should be tried for the capture adapter `(target_luid, target_vendor)`.
+/// Returns `None` if the MFT belongs to a non-target GPU adapter/vendor so we never create or leak
+/// GPU contexts across unrelated discrete GPUs. Returns `Some(same_gpu)` when allowed.
+fn hw_mft_matches_target(
+    mft_name: &str,
+    mft_luid: Option<u64>,
+    target_luid: u64,
+    target_vendor: u32,
+) -> Option<bool> {
+    if let Some(ml) = mft_luid {
+        if ml != target_luid {
+            return None;
+        }
+        return Some(true);
+    }
+    let mft_vendor = mft_vendor_id(mft_name);
+    match (target_vendor, mft_vendor) {
+        (0x10DE | 0x1002 | 0x8086, Some(mv)) if mv == target_vendor => Some(true),
+        (0x10DE | 0x1002 | 0x8086, Some(_)) => None, // Different GPU vendor: do not touch non-target GPU
+        (0x10DE | 0x1002 | 0x8086, None) => Some(false), // Generic HW MFT without vendor tag
+        // Virtual/unknown display adapter (e.g., Parsec VDD / Basic Render): skip foreign vendor HW MFTs
+        // unless LUID matched above, and fall back cleanly to software MFTs without cross-GPU leaks.
+        (_, Some(_)) => None,
+        (_, None) => Some(false),
+    }
+}
+
+/// Enumerate MFT activation objects and transfer ownership of every `IMFActivate` out of the
+/// CoTaskMem array before freeing it (preventing COM refcount leaks).
+fn enum_mft_activates(
+    flags: MFT_ENUM_FLAG,
+    out_info: &MFT_REGISTER_TYPE_INFO,
+    adapter_luid: Option<u64>,
+) -> Vec<IMFActivate> {
+    let mut result = Vec::new();
+    unsafe {
+        let mut pp_activate: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count = 0u32;
+
+        let ok = if let Some(luid) = adapter_luid {
+            let mut attrs = None;
+            if MFCreateAttributes(&mut attrs, 1).is_ok() {
+                if let Some(a) = attrs {
+                    let _ = a.SetUINT64(&MFT_ENUM_ADAPTER_LUID, luid);
+                    MFTEnum2(
+                        MFT_CATEGORY_VIDEO_ENCODER,
+                        flags,
+                        None,
+                        Some(out_info),
+                        &a,
+                        &mut pp_activate,
+                        &mut count,
+                    )
+                    .is_ok()
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let ok = if ok {
+            true
+        } else {
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                flags,
+                None,
+                Some(out_info),
+                &mut pp_activate,
+                &mut count,
+            )
+            .is_ok()
+        };
+
+        if ok && !pp_activate.is_null() {
+            if count > 0 {
+                let slice = std::slice::from_raw_parts_mut(pp_activate, count as usize);
+                result.reserve(count as usize);
+                for item in slice.iter_mut() {
+                    if let Some(act) = item.take() {
+                        result.push(act);
+                    }
+                }
+            }
+            CoTaskMemFree(Some(pp_activate as *const _));
+        }
+    }
+    result
 }
 
 impl HevcEncoder {
@@ -637,51 +867,50 @@ impl HevcEncoder {
         let mut candidates: Vec<(bool, bool, String, IMFActivate)> = Vec::new();
         let target_luid = pack_u64(adapter_luid.HighPart as u32, adapter_luid.LowPart);
 
-        for (is_hw, flags) in [
-            (
-                true,
-                MFT_ENUM_FLAG_HARDWARE
-                    | MFT_ENUM_FLAG_ASYNCMFT
-                    | MFT_ENUM_FLAG_SYNCMFT
-                    | MFT_ENUM_FLAG_SORTANDFILTER,
-            ),
-            (false, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER),
-        ] {
-            unsafe {
-                let mut pp_activate: *mut Option<IMFActivate> = std::ptr::null_mut();
-                let mut count = 0u32;
-                if MFTEnumEx(
-                    MFT_CATEGORY_VIDEO_ENCODER,
-                    flags,
-                    None,
-                    Some(&out_info),
-                    &mut pp_activate,
-                    &mut count,
-                )
-                .is_ok()
-                    && count > 0
-                    && !pp_activate.is_null()
-                {
-                    let slice = std::slice::from_raw_parts(pp_activate, count as usize);
-                    for item in slice {
-                        if let Some(act) = item {
-                            let name = activate_friendly_name(act);
-                            let luid_match = act
-                                .GetUINT64(&MFT_ENUM_ADAPTER_LUID)
-                                .map(|l| l == target_luid)
-                                .unwrap_or(false);
-                            let same_gpu = is_hw && (luid_match || vendor_matches_mft(vendor_id, &name));
-                            if !candidates.iter().any(|(hw, sg, n, _)| *hw == is_hw && *sg == same_gpu && n == &name) {
-                                candidates.push((is_hw, same_gpu, name, act.clone()));
-                            }
-                        }
-                    }
-                    CoTaskMemFree(Some(pp_activate as *const _));
-                }
+        // Pass 1: Hardware MFTs only (do NOT OR SYNCMFT/ASYNCMFT here, otherwise software MFTs get
+        // mixed into the hardware pass). Filter strictly to the target GPU adapter/vendor.
+        let hw_acts = enum_mft_activates(
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            &out_info,
+            Some(target_luid),
+        );
+        for act in hw_acts {
+            let name = activate_friendly_name(&act);
+            let mft_luid = unsafe { act.GetUINT64(&MFT_ENUM_ADAPTER_LUID).ok() };
+            let Some(same_gpu) = hw_mft_matches_target(&name, mft_luid, target_luid, vendor_id) else {
+                log::debug!(
+                    "skipping non-target GPU HEVC MFT \"{}\" (mft_luid={:?}, target_vendor=0x{:04X})",
+                    name,
+                    mft_luid,
+                    vendor_id
+                );
+                continue;
+            };
+            if !candidates.iter().any(|(hw, _, n, _)| *hw && n == &name) {
+                candidates.push((true, same_gpu, name, act));
             }
         }
 
-        // Priority: (hardware + same GPU) > (hardware other GPU) > (software)
+        // Pass 2: Software/local MFT fallback (no MFT_ENUM_FLAG_HARDWARE).
+        let sw_acts = enum_mft_activates(
+            MFT_ENUM_FLAG_SYNCMFT
+                | MFT_ENUM_FLAG_ASYNCMFT
+                | MFT_ENUM_FLAG_LOCALMFT
+                | MFT_ENUM_FLAG_SORTANDFILTER,
+            &out_info,
+            None,
+        );
+        for act in sw_acts {
+            let name = activate_friendly_name(&act);
+            if mft_vendor_id(&name).is_some() {
+                continue;
+            }
+            if !candidates.iter().any(|(_, _, n, _)| n == &name) {
+                candidates.push((false, false, name, act));
+            }
+        }
+
+        // Priority: (hardware + same GPU) > (generic hardware) > (software)
         candidates.sort_by_key(|(is_hw, same_gpu, _, _)| match (*is_hw, *same_gpu) {
             (true, true) => 0,
             (true, false) => 1,
@@ -701,7 +930,7 @@ impl HevcEncoder {
                     try_dxgi
                 );
                 match Self::try_open(
-                    &act,
+                    act.clone(),
                     name.clone(),
                     !is_hw,
                     try_dxgi,
@@ -744,7 +973,7 @@ impl HevcEncoder {
 
     #[allow(clippy::too_many_arguments)]
     fn try_open(
-        act: &IMFActivate,
+        act: IMFActivate,
         name: String,
         software: bool,
         same_gpu: bool,
@@ -756,12 +985,10 @@ impl HevcEncoder {
         prioritize_speed: bool,
     ) -> Result<Self, String> {
         unsafe {
-            let mft: IMFTransform = act
-                .ActivateObject()
-                .map_err(|e| format!("ActivateObject: {e}"))?;
+            let mut active = ActivatedMft::open(act)?;
 
             let mut is_async = false;
-            if let Ok(attrs) = mft.GetAttributes() {
+            if let Ok(attrs) = active.mft().GetAttributes() {
                 if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
                     is_async = true;
                     attrs
@@ -770,7 +997,6 @@ impl HevcEncoder {
                 }
             }
 
-            let mut dxgi_mgr: Option<IMFDXGIDeviceManager> = None;
             let mut use_dxgi_input = false;
             if same_gpu && !software {
                 let mut token = 0u32;
@@ -779,61 +1005,68 @@ impl HevcEncoder {
                     if let Some(m) = mgr {
                         if m.ResetDevice(device, token).is_ok() {
                             let raw_ptr = m.as_raw() as usize;
-                            if mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, raw_ptr).is_ok() {
+                            if active.mft().ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, raw_ptr).is_ok() {
                                 use_dxgi_input = true;
-                                dxgi_mgr = Some(m);
+                                active.d3d_manager_set = true;
+                                active.dxgi_mgr = Some(m);
                             }
                         }
                     }
                 }
             }
 
-            let codec_api: Option<ICodecAPI> = mft.cast().ok();
-            if let Some(ref api) = codec_api {
+            active.codec_api = active.mft().cast().ok();
+            if let Some(ref api) = active.codec_api {
                 configure_codec_api(api, bitrate_bps, fps, prioritize_speed);
             }
 
             // Set OUTPUT type first (HEVC Main 8-bit 4:2:0)
             let out_type = make_hevc_output_type(width, height, fps, bitrate_bps)?;
-            mft.SetOutputType(0, &out_type, 0)
+            active
+                .mft()
+                .SetOutputType(0, &out_type, 0)
                 .map_err(|e| format!("SetOutputType(HEVC): {e}"))?;
 
             // Set INPUT type second (NV12)
-            let in_type = find_or_make_nv12_input_type(&mft, width, height, fps)?;
-            mft.SetInputType(0, &in_type, 0)
+            let in_type = find_or_make_nv12_input_type(active.mft(), width, height, fps)?;
+            active
+                .mft()
+                .SetInputType(0, &in_type, 0)
                 .map_err(|e| format!("SetInputType(NV12): {e}"))?;
 
             // Re-apply low-latency CodecAPI settings after media types (some MFTs require this)
-            if let Some(ref api) = codec_api {
+            if let Some(ref api) = active.codec_api {
                 configure_codec_api(api, bitrate_bps, fps, prioritize_speed);
             }
 
-            let stream_info = mft.GetOutputStreamInfo(0).unwrap_or_default();
+            let stream_info = active.mft().GetOutputStreamInfo(0).unwrap_or_default();
             let provides = (stream_info.dwFlags
                 & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
                     | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
                 != 0;
             let min_size = stream_info.cbSize.max(512 * 1024);
 
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+            active
+                .mft()
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
                 .map_err(|e| format!("NOTIFY_BEGIN_STREAMING: {e}"))?;
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+            active.streaming_started = true;
+            active
+                .mft()
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
                 .map_err(|e| format!("NOTIFY_START_OF_STREAM: {e}"))?;
 
-            let events = if is_async {
-                Some(
-                    mft.cast::<IMFMediaEventGenerator>()
+            if is_async {
+                active.events = Some(
+                    active
+                        .mft()
+                        .cast::<IMFMediaEventGenerator>()
                         .map_err(|e| format!("QI IMFMediaEventGenerator: {e}"))?,
-                )
-            } else {
-                None
-            };
+                );
+            }
 
             Ok(Self {
-                mft,
-                events,
-                codec_api,
-                _dxgi_mgr: dxgi_mgr,
+                active,
                 use_dxgi_input,
                 name,
                 software,
@@ -913,7 +1146,7 @@ impl HevcEncoder {
         stop: &AtomicBool,
         on_au: &dyn Fn(Option<Vec<Vec<u8>>>, Vec<u8>, bool),
     ) -> Result<(), String> {
-        if self.events.is_some() {
+        if self.active.events.is_some() {
             // Async MFT path
             self.drain_async_events(on_au)?;
             let deadline = Instant::now() + Duration::from_millis(500);
@@ -924,7 +1157,7 @@ impl HevcEncoder {
                 if Instant::now() >= deadline {
                     return Err("timed out waiting for METransformNeedInput".into());
                 }
-                if !self.poll_one_async_event(on_au)? {
+                if matches!(self.poll_one_async_event(on_au)?, AsyncEvent::None) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
@@ -934,20 +1167,29 @@ impl HevcEncoder {
                 self.trigger_force_keyframe();
             }
             unsafe {
-                self.mft
+                self.active
+                    .mft()
                     .ProcessInput(0, sample, 0)
                     .map_err(|e| format!("ProcessInput(async): {e}"))?;
             }
 
-            // Wait briefly for the encoded output (low-latency: typically 1-3 ms)
+            // Wait briefly for the encoded output (low-latency NVENC/AMF: typically 2-5 ms).
+            // Keep waiting past METransformNeedInput so a frame submitted right before the screen
+            // goes still isn't stranded in the MFT's output queue until the next keepalive tick.
             let out_deadline = Instant::now() + Duration::from_millis(50);
             while Instant::now() < out_deadline && !stop.load(Ordering::Relaxed) {
-                if self.poll_one_async_event(on_au)? {
-                    // Got an event (either HaveOutput or next NeedInput); drain any remaining ready events
-                    self.drain_async_events(on_au)?;
-                    break;
+                match self.poll_one_async_event(on_au)? {
+                    AsyncEvent::HaveOutput => {
+                        self.drain_async_events(on_au)?;
+                        break;
+                    }
+                    AsyncEvent::Other => {
+                        // Consumed METransformNeedInput or another event; keep polling for HaveOutput.
+                    }
+                    AsyncEvent::None => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(1));
             }
             Ok(())
         } else {
@@ -956,7 +1198,8 @@ impl HevcEncoder {
                 self.trigger_force_keyframe();
             }
             unsafe {
-                self.mft
+                self.active
+                    .mft()
                     .ProcessInput(0, sample, 0)
                     .map_err(|e| format!("ProcessInput(sync): {e}"))?;
             }
@@ -972,7 +1215,7 @@ impl HevcEncoder {
     }
 
     fn trigger_force_keyframe(&self) {
-        if let Some(ref api) = self.codec_api {
+        if let Some(ref api) = self.active.codec_api {
             let v = VARIANT::from(1u32);
             unsafe {
                 let _ = api.SetValue(&CODECAPI_AVENC_VIDEO_FORCE_KEY_FRAME, &v);
@@ -984,29 +1227,32 @@ impl HevcEncoder {
         &mut self,
         on_au: &dyn Fn(Option<Vec<Vec<u8>>>, Vec<u8>, bool),
     ) -> Result<(), String> {
-        while self.poll_one_async_event(on_au)? {}
+        while !matches!(self.poll_one_async_event(on_au)?, AsyncEvent::None) {}
         Ok(())
     }
 
     fn poll_one_async_event(
         &mut self,
         on_au: &dyn Fn(Option<Vec<Vec<u8>>>, Vec<u8>, bool),
-    ) -> Result<bool, String> {
-        let Some(ref gen) = self.events else { return Ok(false) };
+    ) -> Result<AsyncEvent, String> {
+        let Some(ref gen) = self.active.events else { return Ok(AsyncEvent::None) };
         let ev = unsafe {
             match gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                 Ok(e) => e,
-                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(false),
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(AsyncEvent::None),
                 Err(e) => return Err(format!("GetEvent: {e}")),
             }
         };
         let ev_type = unsafe { ev.GetType().map_err(|e| format!("Event::GetType: {e}"))? };
         if ev_type == METransformNeedInput.0 as u32 {
             self.need_input_credits += 1;
+            Ok(AsyncEvent::Other)
         } else if ev_type == METransformHaveOutput.0 as u32 {
             let _ = self.pull_output(on_au)?;
+            Ok(AsyncEvent::HaveOutput)
+        } else {
+            Ok(AsyncEvent::Other)
         }
-        Ok(true)
     }
 
     fn pull_output(
@@ -1031,7 +1277,7 @@ impl HevcEncoder {
                 pEvents: std::mem::ManuallyDrop::new(None),
             }];
             let mut status = 0u32;
-            let res = self.mft.ProcessOutput(0, &mut out_buf, &mut status);
+            let res = self.active.mft().ProcessOutput(0, &mut out_buf, &mut status);
 
             // Always release COM pointers from ManuallyDrop without leaking refs
             let [buf0] = out_buf;
@@ -1063,12 +1309,12 @@ impl HevcEncoder {
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(false),
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     log::info!("MFT stream change: renegotiating output type");
-                    if let Ok(nt) = self.mft.GetOutputAvailableType(0, 0) {
-                        let _ = self.mft.SetOutputType(0, &nt, 0);
+                    if let Ok(nt) = self.active.mft().GetOutputAvailableType(0, 0) {
+                        let _ = self.active.mft().SetOutputType(0, &nt, 0);
                     } else if let Ok(nt) = make_hevc_output_type(self.width, self.height, self.fps, self.bitrate_bps) {
-                        let _ = self.mft.SetOutputType(0, &nt, 0);
+                        let _ = self.active.mft().SetOutputType(0, &nt, 0);
                     }
-                    if let Ok(info) = self.mft.GetOutputStreamInfo(0) {
+                    if let Ok(info) = self.active.mft().GetOutputStreamInfo(0) {
                         self.mft_provides_output = (info.dwFlags
                             & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
                                 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
@@ -1079,15 +1325,6 @@ impl HevcEncoder {
                 }
                 Err(e) => Err(format!("ProcessOutput: {e}")),
             }
-        }
-    }
-}
-
-impl Drop for HevcEncoder {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         }
     }
 }
@@ -1245,6 +1482,24 @@ fn run_pipeline(
         }
         (dev, ctx)
     };
+    // Flush deferred D3D11 destruction AFTER converter/encoder/textures/dup drop, BEFORE device drops.
+    let _d3d_flush = D3D11FlushGuard(ctx.clone());
+
+    // Acquire DXGI Desktop Duplication BEFORE initializing Media Foundation encoders so that
+    // lock-screen / UAC / access-denied / display-off failures never allocate encoder sessions.
+    let mut capture_dup: Option<(IDXGIOutput1, IDXGIOutputDuplication)> = if !spec.test_source {
+        let output1: IDXGIOutput1 = output
+            .cast()
+            .map_err(|e| format!("QI IDXGIOutput1: {e}"))?;
+        let dup = unsafe {
+            output1
+                .DuplicateOutput(&device)
+                .map_err(|e| format!("DuplicateOutput({}): {e}", spec.monitor.device_name))?
+        };
+        Some((output1, dup))
+    } else {
+        None
+    };
 
     let src_w = spec.monitor.width;
     let src_h = spec.monitor.height;
@@ -1313,14 +1568,7 @@ fn run_pipeline(
         return Ok(());
     }
 
-    let output1: IDXGIOutput1 = output
-        .cast()
-        .map_err(|e| format!("QI IDXGIOutput1: {e}"))?;
-    let mut dup = unsafe {
-        output1
-            .DuplicateOutput(&device)
-            .map_err(|e| format!("DuplicateOutput({}): {e}", spec.monitor.device_name))?
-    };
+    let (output1, mut dup) = capture_dup.take().unwrap();
 
     let desktop_composited = create_bgra_texture(&device, src_w, src_h)?;
     let mut has_frame = false;
@@ -1329,22 +1577,30 @@ fn run_pipeline(
     let keepalive_period = Duration::from_secs(1);
     let mut last_encode = Instant::now() - keepalive_period;
     let mut next_tick = Instant::now();
+    let mut pending_dirty = false;
 
     while !stop.load(Ordering::Relaxed) {
-        let wait_ms = if has_frame {
-            next_tick
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .clamp(1, 50) as u32
-        } else {
+        let now_before = Instant::now();
+        let wait_ms = if !has_frame {
             100
+        } else if pending_dirty {
+            // Coalesce high-refresh presents (e.g. 144/164 Hz) until the next target FPS slot.
+            // If we're already at or past next_tick, do a non-blocking peek (0 ms) for any fresher
+            // frame and then encode immediately.
+            let rem = next_tick.saturating_duration_since(now_before);
+            if rem.is_zero() {
+                0
+            } else {
+                rem.as_millis().clamp(1, 50) as u32
+            }
+        } else {
+            50
         };
 
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         let acquire = unsafe { dup.AcquireNextFrame(wait_ms, &mut frame_info, &mut resource) };
 
-        let mut dirty = false;
         match acquire {
             Ok(()) => {
                 if spec.cursor_in_video {
@@ -1357,18 +1613,18 @@ fn run_pipeline(
                                 ctx.CopyResource(&desktop_clean, &tex);
                             }
                             has_frame = true;
-                            dirty = true;
+                            pending_dirty = true;
                         }
                     }
                 } else if spec.cursor_in_video && frame_info.LastMouseUpdateTime != 0 && has_frame {
-                    dirty = true;
+                    pending_dirty = true;
                 }
                 unsafe {
                     let _ = dup.ReleaseFrame();
                 }
             }
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                // Screen is still.
+                // Screen is still (or we waited cleanly until next_tick).
             }
             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
                 log::info!("DXGI Desktop Duplication access lost (lock screen / UAC / mode change); switching desktop and reinitializing");
@@ -1389,6 +1645,7 @@ fn run_pipeline(
                 match unsafe { target_out.DuplicateOutput(&device) } {
                     Ok(new_dup) => {
                         dup = new_dup;
+                        pending_dirty = false;
                         keyframe.store(true, Ordering::SeqCst);
                         continue;
                     }
@@ -1401,11 +1658,13 @@ fn run_pipeline(
         let now = Instant::now();
         let force_key = keyframe.load(Ordering::SeqCst);
         let need_keepalive = has_frame && now.saturating_duration_since(last_encode) >= keepalive_period;
+        let dirty_due = pending_dirty && now >= next_tick;
 
-        if has_frame && (dirty || force_key || need_keepalive) {
+        if has_frame && (dirty_due || force_key || need_keepalive) {
             if force_key {
                 keyframe.store(false, Ordering::SeqCst);
             }
+            pending_dirty = false;
             let src_tex = if spec.cursor_in_video {
                 cursor.draw_onto(&device, &ctx, &desktop_clean, &desktop_composited, src_w, src_h);
                 &desktop_composited
@@ -1422,8 +1681,9 @@ fn run_pipeline(
             }
             last_encode = Instant::now();
             next_tick = last_encode + frame_period;
-        } else if now >= next_tick {
-            next_tick = now + frame_period;
+        } else if !pending_dirty && now >= next_tick {
+            // Keep next_tick at `now` while idle so the very next screen change encodes with 0 wait.
+            next_tick = now;
         }
     }
 
@@ -1433,3 +1693,185 @@ fn run_pipeline(
 /// Silence unused import warning for PROPVARIANT if not directly referenced.
 #[allow(dead_code)]
 fn _keep_imports(_: PROPVARIANT) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::display::enumerate_monitors;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+
+    fn process_handle_count() -> u32 {
+        let mut count = 0u32;
+        unsafe {
+            let _ = GetProcessHandleCount(GetCurrentProcess(), &mut count);
+        }
+        count
+    }
+
+    #[test]
+    fn hw_mft_target_filtering_avoids_cross_gpu() {
+        const NVIDIA: u32 = 0x10DE;
+        const AMD: u32 = 0x1002;
+        const INTEL: u32 = 0x8086;
+        const PARSEC_VIRTUAL: u32 = 0x1414;
+
+        // Target NVIDIA: allow NVIDIA, skip AMD and Intel
+        assert_eq!(hw_mft_matches_target("NVIDIA HEVC Encoder MFT", None, 0x100, NVIDIA), Some(true));
+        assert_eq!(hw_mft_matches_target("AMDh265Encoder", None, 0x100, NVIDIA), None);
+        assert_eq!(hw_mft_matches_target("Intel Quick Sync Video H.265 Encoder MFT", None, 0x100, NVIDIA), None);
+
+        // Target AMD: allow AMD, skip NVIDIA
+        assert_eq!(hw_mft_matches_target("AMDh265Encoder", None, 0x200, AMD), Some(true));
+        assert_eq!(hw_mft_matches_target("NVIDIA HEVC Encoder MFT", None, 0x200, AMD), None);
+
+        // Target Intel: allow Intel, skip NVIDIA and AMD
+        assert_eq!(hw_mft_matches_target("Intel QSV HEVC", None, 0x300, INTEL), Some(true));
+        assert_eq!(hw_mft_matches_target("AMDh265Encoder", None, 0x300, INTEL), None);
+
+        // Explicit LUID takes precedence
+        assert_eq!(hw_mft_matches_target("NVIDIA HEVC Encoder MFT", Some(0x100), 0x100, NVIDIA), Some(true));
+        assert_eq!(hw_mft_matches_target("NVIDIA HEVC Encoder MFT", Some(0x999), 0x100, NVIDIA), None);
+
+        // Virtual/unknown adapter: do not activate unrelated discrete GPU MFTs
+        assert_eq!(hw_mft_matches_target("NVIDIA HEVC Encoder MFT", None, 0x400, PARSEC_VIRTUAL), None);
+        assert_eq!(hw_mft_matches_target("AMDh265Encoder", None, 0x400, PARSEC_VIRTUAL), None);
+    }
+
+    /// Probe the current COM refcount of a COM interface without changing it.
+    unsafe fn com_refcount<T: Interface>(obj: &T) -> u32 {
+        let raw = obj.as_raw();
+        let vtbl = *(raw as *const *const unsafe extern "system" fn(*mut core::ffi::c_void) -> u32);
+        let _ = (*vtbl.add(1))(raw); // AddRef
+        (*vtbl.add(2))(raw) // Release -> returns remaining refcount
+    }
+
+    #[test]
+    fn bgra_to_nv12_and_encoder_no_com_or_handle_leak() {
+        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).try_init();
+        let mons = enumerate_monitors();
+        let Some(mon) = mons.iter().find(|m| m.primary).or_else(|| mons.first()).cloned() else {
+            return;
+        };
+        let _guard = ComMfGuard::init().expect("ComMfGuard::init");
+
+        // 1. Verify BgraToNv12::convert leaks 0 handles over 300 frames and drops ID3D11Device refcount to 1.
+        {
+            let (adapter, _output, _luid) = find_dxgi_output(&mon.device_name).expect("find_dxgi_output");
+            let (device, ctx) = unsafe {
+                let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+                let mut dev = None;
+                let mut ctx = None;
+                D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    Some(&mut ctx),
+                )
+                .expect("D3D11CreateDevice");
+                let dev = dev.unwrap();
+                let ctx = ctx.unwrap();
+                if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+                    let _ = mt.SetMultithreadProtected(true);
+                }
+                (dev, ctx)
+            };
+            {
+                let _flush = D3D11FlushGuard(ctx.clone());
+                let bgra = create_bgra_texture(&device, 640, 360).expect("bgra");
+                let mut conv = BgraToNv12::new(&device, &ctx, 640, 360, 640, 360, 60).expect("BgraToNv12");
+                let _ = conv.convert(&bgra).expect("warmup convert");
+                let h0 = process_handle_count();
+                for _ in 0..300 {
+                    let _ = conv.convert(&bgra).expect("convert");
+                }
+                let h1 = process_handle_count();
+                assert_eq!(
+                    h1, h0,
+                    "BgraToNv12::convert leaked handles over 300 frames ({h0} -> {h1})"
+                );
+                drop(conv);
+                drop(bgra);
+            }
+            drop(ctx);
+            drop(adapter);
+            let rc = unsafe { com_refcount(&device) };
+            assert_eq!(
+                rc, 1,
+                "ID3D11Device still has leaked COM references after BgraToNv12 drop (refcount={rc})"
+            );
+            drop(device);
+        }
+
+        // 2. Verify repeated HevcEncoder::create + drop releases COM refs and avoids the +750 handles/cycle leak.
+        let run_encoder_cycle = || {
+            let (adapter, _output, luid) = find_dxgi_output(&mon.device_name).expect("find_dxgi_output");
+            let vendor_id = unsafe { adapter.GetDesc1().map(|d| d.VendorId).unwrap_or(0) };
+            let (device, ctx) = unsafe {
+                let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+                let mut dev = None;
+                let mut ctx = None;
+                D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    Some(&mut ctx),
+                )
+                .expect("D3D11CreateDevice");
+                let dev = dev.unwrap();
+                let ctx = ctx.unwrap();
+                if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+                    let _ = mt.SetMultithreadProtected(true);
+                }
+                (dev, ctx)
+            };
+            {
+                let _flush = D3D11FlushGuard(ctx.clone());
+                let bgra = create_bgra_texture(&device, 640, 360).expect("bgra");
+                let mut conv = BgraToNv12::new(&device, &ctx, 640, 360, 640, 360, 60).expect("BgraToNv12");
+                for _ in 0..10 {
+                    let _ = conv.convert(&bgra).expect("convert");
+                }
+                let enc = HevcEncoder::create(&device, luid, vendor_id, 640, 360, 60, 8_000_000, false)
+                    .expect("HevcEncoder::create");
+                drop(enc);
+                drop(conv);
+                drop(bgra);
+            }
+            drop(ctx);
+            drop(adapter);
+            let rc = unsafe { com_refcount(&device) };
+            assert_eq!(
+                rc, 1,
+                "ID3D11Device still has leaked COM references after HevcEncoder drop (refcount={rc})"
+            );
+            drop(device);
+        };
+
+        run_encoder_cycle();
+        std::thread::sleep(Duration::from_millis(100));
+        let baseline = process_handle_count();
+
+        for _ in 0..5 {
+            run_encoder_cycle();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let after = process_handle_count();
+        let delta = after.saturating_sub(baseline);
+        println!("encoder recreate handles: baseline={baseline} after_5x={after} delta=+{delta}");
+        // Previously leaked ~3,750 handles over 5 cycles (+750/cycle); allow only minor GPU driver overhead.
+        assert!(
+            delta <= 64,
+            "handle count grew by +{delta} over 5 encoder+converter cycles (baseline={baseline}, after={after})"
+        );
+    }
+}

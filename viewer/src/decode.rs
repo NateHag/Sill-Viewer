@@ -171,73 +171,114 @@ pub fn spawn(rx: Receiver<VideoPacket>, shared: Arc<Mutex<Shared>>, wake: Arc<dy
         let mut frame = ff::frame::Video::empty();
         let mut sw = ff::frame::Video::empty();
         let mut errors = 0;
-        while let Ok(mut pkt) = rx.recv() {
-            if let Some(p) = pkt.params.take() {
-                // New parameter sets mean a new stream: another size or format. A hardware decoder
-                // can keep its old, larger surfaces and write the new picture into their top-left
-                // corner, so the old picture shows around it. A fresh decoder starts clean.
-                if params.as_ref().is_some_and(|old| *old != p) {
-                    log::info!("the stream changed (new parameter sets): reopening the decoder");
-                    if let Ok(d) = open(use_hw) {
-                        dec = d;
-                        if dec.hw.is_none() {
-                            use_hw = false;
+        let mut batch: Vec<VideoPacket> = Vec::with_capacity(16);
+        while let Ok(first) = rx.recv() {
+            batch.clear();
+            batch.push(first);
+            while let Ok(more) = rx.try_recv() {
+                batch.push(more);
+            }
+
+            // If a newer keyframe is already queued, preserve any updated parameter sets and jump
+            // straight to that keyframe instead of decoding obsolete earlier frames.
+            let start_idx = if let Some(k) = batch.iter().rposition(|p| p.key) {
+                for pkt in &mut batch[..k] {
+                    if let Some(p) = pkt.params.take() {
+                        if params.as_ref().is_some_and(|old| *old != p) {
+                            log::info!("the stream changed (new parameter sets): reopening the decoder");
+                            if let Ok(d) = open(use_hw) {
+                                dec = d;
+                                if dec.hw.is_none() {
+                                    use_hw = false;
+                                }
+                            }
+                        }
+                        params = Some(p);
+                    }
+                }
+                if k > 0 {
+                    log::debug!("skipped {k} stale queued frame(s) to catch up to keyframe");
+                }
+                k
+            } else {
+                0
+            };
+
+            // Decode every packet from start_idx.. so the HEVC reference buffer stays valid,
+            // but defer GPU->CPU transfer + plane copy + repaint until after the batch so only
+            // the newest picture is read back and displayed.
+            let mut newest_frame = ff::frame::Video::empty();
+            let mut have_newest = false;
+            for pkt in &mut batch[start_idx..] {
+                if let Some(p) = pkt.params.take() {
+                    // New parameter sets mean a new stream: another size or format. A hardware decoder
+                    // can keep its old, larger surfaces and write the new picture into their top-left
+                    // corner, so the old picture shows around it. A fresh decoder starts clean.
+                    if params.as_ref().is_some_and(|old| *old != p) {
+                        log::info!("the stream changed (new parameter sets): reopening the decoder");
+                        if let Ok(d) = open(use_hw) {
+                            dec = d;
+                            if dec.hw.is_none() {
+                                use_hw = false;
+                            }
                         }
                     }
+                    params = Some(p);
                 }
-                params = Some(p);
-            }
-            if !have_key {
-                if !pkt.key || params.is_none() {
-                    continue;          // the decoder starts at a keyframe with its parameter sets
-                }
-                have_key = true;
-            }
-            let ps = if pkt.key { params.as_deref() } else { None };
-            wire::to_annexb(ps, &pkt.au, pkt.nal_len, &mut annexb);
-            let packet = ff::Packet::copy(&annexb);
-            if let Err(e) = dec.dec.send_packet(&packet) {
-                log::warn!("send_packet: {e}");
-                errors += 1;
-                if errors > 5 && use_hw {
-                    log::warn!("hardware decoding fails here; switching to software");
-                    use_hw = false;
-                    if let Ok(d) = open(false) {
-                        dec = d;
-                        shared.lock().unwrap().decoder = "software".into();
+                if !have_key {
+                    if !pkt.key || params.is_none() {
+                        continue;          // the decoder starts at a keyframe with its parameter sets
                     }
-                    have_key = false;
-                    errors = 0;
+                    have_key = true;
                 }
-                continue;
+                let ps = if pkt.key { params.as_deref() } else { None };
+                wire::to_annexb(ps, &pkt.au, pkt.nal_len, &mut annexb);
+                let packet = ff::Packet::copy(&annexb);
+                if let Err(e) = dec.dec.send_packet(&packet) {
+                    log::warn!("send_packet: {e}");
+                    errors += 1;
+                    if errors > 5 && use_hw {
+                        log::warn!("hardware decoding fails here; switching to software");
+                        use_hw = false;
+                        if let Ok(d) = open(false) {
+                            dec = d;
+                            shared.lock().unwrap().decoder = "software".into();
+                        }
+                        have_key = false;
+                        errors = 0;
+                    }
+                    continue;
+                }
+                while dec.dec.receive_frame(&mut frame).is_ok() {
+                    errors = 0;
+                    std::mem::swap(&mut newest_frame, &mut frame);
+                    have_newest = true;
+                }
             }
-            // Many packets waiting means the decoder is behind: decode them all, show the last.
-            let mut newest = None;
-            while dec.dec.receive_frame(&mut frame).is_ok() {
-                errors = 0;
-                let src = if frame.format() == ff::format::Pixel::None || is_hw(&frame) {
+
+            if have_newest {
+                let src = if newest_frame.format() == ff::format::Pixel::None || is_hw(&newest_frame) {
                     // A fresh frame each time: given one that already holds buffers, FFmpeg copies
                     // into them at their old size, so a smaller picture lands in the top-left
                     // corner of the last bigger one and the rest of that one stays on screen.
                     sw = ff::frame::Video::empty();
                     unsafe {
-                        if ffi::av_hwframe_transfer_data(sw.as_mut_ptr(), frame.as_ptr(), 0) < 0 {
+                        if ffi::av_hwframe_transfer_data(sw.as_mut_ptr(), newest_frame.as_ptr(), 0) < 0 {
                             continue;
                         }
                     }
                     &sw
                 } else {
-                    &frame
+                    &newest_frame
                 };
-                newest = picture(src);
-            }
-            if let Some(p) = newest {
-                let mut s = shared.lock().unwrap();
-                s.decoded += 1;
-                s.size = (p.width, p.height);
-                s.latest = Some(p);
-                drop(s);
-                wake();
+                if let Some(p) = picture(src) {
+                    let mut s = shared.lock().unwrap();
+                    s.decoded += 1;
+                    s.size = (p.width, p.height);
+                    s.latest = Some(p);
+                    drop(s);
+                    wake();
+                }
             }
         }
     }).ok();

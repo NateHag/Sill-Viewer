@@ -43,8 +43,11 @@ struct Inner {
     sessions: Vec<Arc<Session>>,
     active: Value,
     running: Option<StreamSpec>,
+    pipeline_gen: u64,
     pipeline: Option<PipelineHandle>,
+    retired_pipelines: Vec<PipelineHandle>,
     cursor_watcher: Option<CursorWatcher>,
+    retired_cursors: Vec<CursorWatcher>,
     last_cursor_shape: Option<Vec<u8>>,
     audio_capture: Option<AudioCapture>,
     idle_since: Option<Instant>,
@@ -56,6 +59,15 @@ struct Inner {
     advertiser: Option<Advertiser>,
     fit_saved: Option<(String, windows::Win32::Graphics::Gdi::DEVMODEW)>,
     fit_target: Option<(String, u32, u32)>,
+}
+
+fn retry_backoff(fail_count: u32) -> Duration {
+    if fail_count == 0 {
+        Duration::from_millis(250)
+    } else {
+        let exp = fail_count.saturating_sub(1).min(6) as i32;
+        Duration::from_secs_f64((0.5 * 2.0f64.powi(exp)).min(30.0))
+    }
 }
 
 pub struct Host {
@@ -71,8 +83,10 @@ pub struct Host {
     inner: Mutex<Inner>,
     input: Mutex<InputController>,
     file_id: AtomicU32,
+    active_file_sends: Arc<AtomicU32>,
     apply_needed: AtomicBool,
     quit_flag: AtomicBool,
+    watchdog_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     on_status_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -125,8 +139,11 @@ impl Host {
                 sessions: Vec::new(),
                 active: json!({"none": {}}),
                 running: None,
+                pipeline_gen: 0,
                 pipeline: None,
+                retired_pipelines: Vec::new(),
                 cursor_watcher: None,
+                retired_cursors: Vec::new(),
                 last_cursor_shape: None,
                 audio_capture: None,
                 idle_since: None,
@@ -141,8 +158,10 @@ impl Host {
             }),
             input: Mutex::new(InputController::new(cfg.command_key)),
             file_id: AtomicU32::new(1),
+            active_file_sends: Arc::new(AtomicU32::new(0)),
             apply_needed: AtomicBool::new(false),
             quit_flag: AtomicBool::new(false),
+            watchdog_thread: Mutex::new(None),
             on_status_change: Mutex::new(None),
         });
 
@@ -151,10 +170,11 @@ impl Host {
         // Coordinator / watchdog loop
         {
             let h = host.clone();
-            std::thread::Builder::new()
+            let handle = std::thread::Builder::new()
                 .name("host-watchdog".into())
                 .spawn(move || h.watchdog_loop())
                 .ok();
+            *host.watchdog_thread.lock().unwrap() = handle;
         }
 
         log::info!(
@@ -255,6 +275,8 @@ impl Host {
         {
             let mut inner = self.inner.lock().unwrap();
             inner.monitors = mons;
+            inner.fail_count = 0;
+            inner.retry_after = None;
         }
         self.broadcast_window_list();
         self.apply_needed.store(true, Ordering::SeqCst);
@@ -281,6 +303,9 @@ impl Host {
     pub fn quit(&self) {
         log::info!("quitting Sill Host");
         self.quit_flag.store(true, Ordering::SeqCst);
+        if let Some(h) = self.watchdog_thread.lock().unwrap().take() {
+            let _ = h.join();
+        }
         self.release_everything();
         let sessions = self.inner.lock().unwrap().sessions.clone();
         for s in sessions {
@@ -579,20 +604,47 @@ impl Host {
         })
     }
 
-    fn stop_stream(&self) {
-        let (pipe, cw, ac) = {
+    /// Join any previously failed/retired pipeline or cursor threads so thread count stays bounded
+    /// and GPU teardown completes before a replacement pipeline initializes.
+    fn reap_retired(&self) {
+        let (pipes, cursors) = {
             let mut inner = self.inner.lock().unwrap();
+            (
+                std::mem::take(&mut inner.retired_pipelines),
+                std::mem::take(&mut inner.retired_cursors),
+            )
+        };
+        for p in pipes {
+            p.stop();
+        }
+        for c in cursors {
+            c.stop();
+        }
+    }
+
+    fn stop_stream(&self) {
+        let (pipe, cw, ac, retired_pipes, retired_cursors) = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.pipeline_gen = inner.pipeline_gen.wrapping_add(1);
             inner.running = None;
             (
                 inner.pipeline.take(),
                 inner.cursor_watcher.take(),
                 inner.audio_capture.take(),
+                std::mem::take(&mut inner.retired_pipelines),
+                std::mem::take(&mut inner.retired_cursors),
             )
         };
         if let Some(p) = pipe {
             p.stop();
         }
+        for p in retired_pipes {
+            p.stop();
+        }
         if let Some(c) = cw {
+            c.stop();
+        }
+        for c in retired_cursors {
             c.stop();
         }
         if let Some(a) = ac {
@@ -629,7 +681,21 @@ impl Host {
     }
 
     fn apply_stream(self: &Arc<Self>) {
+        self.reap_retired();
         self.apply_fit_mode_if_needed();
+        let need_refresh_monitors = {
+            let inner = self.inner.lock().unwrap();
+            if inner.retry_after.is_some_and(|t| Instant::now() < t) {
+                return;
+            }
+            !self.test_source && inner.fail_count > 0 && inner.pipeline.is_none()
+        };
+        if need_refresh_monitors {
+            let mons = enumerate_monitors();
+            if !mons.is_empty() {
+                self.inner.lock().unwrap().monitors = mons;
+            }
+        }
         let (spec, already_ok) = {
             let inner = self.inner.lock().unwrap();
             if inner.retry_after.is_some_and(|t| Instant::now() < t) {
@@ -662,6 +728,12 @@ impl Host {
             spec.cursor_in_video
         );
 
+        let gen = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.pipeline_gen = inner.pipeline_gen.wrapping_add(1);
+            inner.pipeline_gen
+        };
+
         let host_au = self.clone();
         let on_au = Arc::new(move |params: Option<Vec<Vec<u8>>>, au: Vec<u8>, key: bool| {
             host_au.on_au(params, au, key);
@@ -669,7 +741,7 @@ impl Host {
 
         let host_fail = self.clone();
         let on_fail = Arc::new(move |reason: String| {
-            host_fail.on_pipeline_failed(reason);
+            host_fail.on_pipeline_failed(gen, reason);
         });
 
         let pipe = PipelineHandle::start(spec.clone(), on_au, on_fail);
@@ -691,12 +763,20 @@ impl Host {
         };
         {
             let mut inner = self.inner.lock().unwrap();
-            inner.running = Some(spec);
-            inner.pipeline = Some(pipe);
-            inner.cursor_watcher = cw;
-            inner.last_frames = (0, Instant::now());
-            inner.rate_mark = (0, Instant::now());
-            inner.retry_after = None;
+            if inner.pipeline_gen == gen {
+                inner.running = Some(spec);
+                inner.pipeline = Some(pipe);
+                inner.cursor_watcher = cw;
+                inner.last_frames = (0, Instant::now());
+                inner.rate_mark = (0, Instant::now());
+                inner.retry_after = None;
+            } else {
+                // Pipeline already failed before we finished storing it; retire handles for joining.
+                inner.retired_pipelines.push(pipe);
+                if let Some(c) = cw {
+                    inner.retired_cursors.push(c);
+                }
+            }
         }
         self.sync_audio_capture();
         self.broadcast_settings(None);
@@ -733,29 +813,47 @@ impl Host {
         }
     }
 
-    fn on_pipeline_failed(&self, reason: String) {
+    fn on_pipeline_failed(&self, gen: u64, reason: String) {
+        if self.quit_flag.load(Ordering::Relaxed) {
+            return;
+        }
         log::warn!("pipeline failed: {reason}");
         let mut inner = self.inner.lock().unwrap();
+        if inner.pipeline_gen != gen {
+            return;
+        }
+        inner.pipeline_gen = inner.pipeline_gen.wrapping_add(1);
         let frames = inner
             .pipeline
             .as_ref()
             .map(|p| p.frames.load(Ordering::Relaxed))
             .unwrap_or(0);
-        inner.fail_count = if frames == 0 { inner.fail_count + 1 } else { 0 };
-        let delay = if inner.fail_count == 0 {
-            Duration::from_millis(250)
+        inner.fail_count = if frames == 0 {
+            inner.fail_count.saturating_add(1)
         } else {
-            Duration::from_secs_f64((0.35 * 1.6f64.powi(inner.fail_count.min(4) as i32)).min(2.0))
+            0
         };
+        let delay = retry_backoff(inner.fail_count);
         inner.retry_after = Some(Instant::now() + delay);
         inner.running = None;
-        inner.pipeline = None;
-        log::info!("retrying stream in {:.1} s", delay.as_secs_f64());
+        if let Some(p) = inner.pipeline.take() {
+            inner.retired_pipelines.push(p);
+        }
+        if let Some(c) = inner.cursor_watcher.take() {
+            inner.retired_cursors.push(c);
+        }
+        log::info!(
+            "retrying stream in {:.1} s (consecutive failures: {})",
+            delay.as_secs_f64(),
+            inner.fail_count
+        );
         self.apply_needed.store(true, Ordering::SeqCst);
     }
 
     fn watchdog_loop(self: Arc<Self>) {
         while !self.quit_flag.load(Ordering::Relaxed) {
+            self.reap_retired();
+
             if self.apply_needed.swap(false, Ordering::SeqCst) {
                 self.apply_stream();
                 self.sync_audio_capture();
@@ -781,7 +879,14 @@ impl Host {
                             inner.fail_count = 0;
                         }
                     } else if now.saturating_duration_since(inner.last_frames.1) > Duration::from_secs(10) {
-                        log::warn!("no frames encoded for 10 s; restarting pipeline");
+                        inner.fail_count = inner.fail_count.saturating_add(1);
+                        let delay = retry_backoff(inner.fail_count);
+                        inner.retry_after = Some(now + delay);
+                        log::warn!(
+                            "no frames encoded for 10 s; stopping pipeline and retrying in {:.1} s (consecutive failures: {})",
+                            delay.as_secs_f64(),
+                            inner.fail_count
+                        );
                         need_restart = true;
                     }
                     let (rm_f, rm_t) = inner.rate_mark;
@@ -801,7 +906,6 @@ impl Host {
 
             if need_restart {
                 self.stop_stream();
-                self.apply_stream();
             } else if need_idle_check {
                 self.apply_stream();
             }
@@ -827,6 +931,8 @@ impl Host {
         {
             let mut inner = self.inner.lock().unwrap();
             inner.active = chosen.clone();
+            inner.fail_count = 0;
+            inner.retry_after = None;
         }
         log::info!("source selected: {chosen}");
         self.broadcast_window_list();
@@ -916,6 +1022,8 @@ impl DoorHandler for Host {
             } else {
                 inner.sessions.push(session.clone());
                 inner.idle_since = None;
+                inner.fail_count = 0;
+                inner.retry_after = None;
                 let wl = self.window_list_locked(&inner);
                 let hs = self.settings_state_locked(&inner, None);
                 let has_pipe = inner.pipeline.is_some();
@@ -1061,17 +1169,33 @@ impl DoorHandler for Host {
                         self.name
                     )));
                 } else {
+                    if self.active_file_sends.load(Ordering::Relaxed) >= 2 {
+                        s.send(files::status_msg("A file transfer is already in progress."));
+                        return;
+                    }
+                    self.active_file_sends.fetch_add(1, Ordering::SeqCst);
+                    let active_sends = self.active_file_sends.clone();
                     let fid = self.file_id.fetch_add(100_000, Ordering::SeqCst);
-                    std::thread::Builder::new()
+                    if std::thread::Builder::new()
                         .name("send-files".into())
                         .spawn(move || {
+                            struct SendGuard(Arc<AtomicU32>);
+                            impl Drop for SendGuard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::SeqCst);
+                                }
+                            }
+                            let _guard = SendGuard(active_sends);
                             let counter = AtomicU32::new(fid);
                             let next_id = || counter.fetch_add(1, Ordering::SeqCst);
                             let send_ctrl = |b: Vec<u8>| s.send(b);
                             let send_bulk = |b: Vec<u8>| s.send_bulk(b);
                             files::send_paths(&paths, &next_id, &send_ctrl, &send_bulk);
                         })
-                        .ok();
+                        .is_err()
+                    {
+                        self.active_file_sends.fetch_sub(1, Ordering::SeqCst);
+                    }
                 }
             }
             wire::AUDIO_CONTROL => {
@@ -1229,6 +1353,19 @@ mod tests {
     }
 
     #[test]
+    fn retry_backoff_is_exponential_and_capped() {
+        assert_eq!(retry_backoff(0), Duration::from_millis(250));
+        assert_eq!(retry_backoff(1), Duration::from_millis(500));
+        assert_eq!(retry_backoff(2), Duration::from_secs(1));
+        assert_eq!(retry_backoff(3), Duration::from_secs(2));
+        assert_eq!(retry_backoff(4), Duration::from_secs(4));
+        assert_eq!(retry_backoff(5), Duration::from_secs(8));
+        assert_eq!(retry_backoff(6), Duration::from_secs(16));
+        assert_eq!(retry_backoff(7), Duration::from_secs(30));
+        assert_eq!(retry_backoff(100), Duration::from_secs(30));
+    }
+
+    #[test]
     fn live_pairing_and_hevc_stream() {
         let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).try_init();
         let tmp_client_dir = std::env::temp_dir().join(format!("sill-test-client-{}", uuid::Uuid::new_v4()));
@@ -1379,5 +1516,105 @@ mod tests {
         host.forget_device(&b64u(&client_id.fingerprint));
         host.quit();
         let _ = std::fs::remove_dir_all(&tmp_client_dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn soak_live_stream_and_restarts() {
+        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).try_init();
+        let soak_secs: u64 = std::env::var("SILL_SOAK_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(120);
+        let tmp_dir = std::env::temp_dir().join(format!("sill-soak-{}", uuid::Uuid::new_v4()));
+        let client_id = Identity::load_or_create_in(&tmp_dir).unwrap();
+        let host = Host::start(
+            HostConfig {
+                name: "SoakWinHost".into(),
+                port: 0,
+                open: true,
+                command_key: CommandKey::Ctrl,
+                test_source: true,
+            },
+            |_| {},
+        )
+        .expect("Host::start failed");
+
+        println!("SOAK_PID={} DURATION={}s", std::process::id(), soak_secs);
+
+        let (mut c, mut s, _) = test_connect(host.port, wire::SESSION_ALPN, None, &client_id);
+        let mut r = Reader::new(32 << 20);
+        client_send(
+            &mut c,
+            &mut s,
+            &wire::jmsg(
+                wire::HELLO,
+                &json!({"appVersion": "0.1.0", "build": "1", "protocol": 1, "device": "Sill Viewer (Windows)"}),
+            ),
+        );
+        client_send(&mut c, &mut s, &wire::jmsg(wire::SELECT_SOURCE, &json!({"desktop": {}})));
+        client_send(&mut c, &mut s, &wire::jmsg(wire::VIEWPORT, &json!({"width": 1280, "height": 720, "fps": 30})));
+
+        let start = Instant::now();
+        let mut last_ping = Instant::now();
+        let mut last_toggle = Instant::now();
+        let mut toggle_count = 0u32;
+        let mut total_frames = 0u64;
+        let mut raw = [0u8; 65536];
+        let mut plain = [0u8; 65536];
+        s.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+
+        while start.elapsed() < Duration::from_secs(soak_secs) {
+            if last_ping.elapsed() >= Duration::from_secs(2) {
+                client_send(&mut c, &mut s, &wire::pack(wire::PING, &1.0f64.to_bits().to_be_bytes(), false, Some(1.0)));
+                last_ping = Instant::now();
+            }
+            // Trigger a full pipeline stop + start every 25 seconds during the soak
+            if last_toggle.elapsed() >= Duration::from_secs(25) {
+                toggle_count += 1;
+                client_send(&mut c, &mut s, &wire::jmsg(wire::SELECT_SOURCE, &json!({"none": {}})));
+                std::thread::sleep(Duration::from_millis(600));
+                client_send(&mut c, &mut s, &wire::jmsg(wire::SELECT_SOURCE, &json!({"desktop": {}})));
+                last_toggle = Instant::now();
+                println!(
+                    "SOAK t={}s: triggered pipeline restart #{toggle_count}, total_frames={total_frames}",
+                    start.elapsed().as_secs()
+                );
+            }
+            match s.read(&mut raw) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut slice = &raw[..n];
+                    while !slice.is_empty() {
+                        c.read_tls(&mut slice).unwrap();
+                        c.process_new_packets().unwrap();
+                        loop {
+                            match c.reader().read(&mut plain) {
+                                Ok(0) => break,
+                                Ok(k) => r.feed(&plain[..k]),
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(e) => panic!("tls read: {e}"),
+                            }
+                        }
+                    }
+                    while let Ok(Some(m)) = r.next() {
+                        if m.kind == wire::FRAME {
+                            total_frames += 1;
+                        }
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) => panic!("socket read: {e}"),
+            }
+        }
+
+        println!("SOAK_DONE total_frames={total_frames} restarts={toggle_count}");
+        assert!(total_frames >= 60, "expected >= 60 encoded frames during soak, got {total_frames}");
+        drop(s);
+        drop(c);
+        host.quit();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

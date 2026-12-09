@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::time::Duration;
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
@@ -74,11 +74,17 @@ pub fn set_text(text: &str) -> bool {
         };
         let ptr = GlobalLock(hmem) as *mut u16;
         if ptr.is_null() {
+            let _ = GlobalFree(hmem);
             return false;
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
         let _ = GlobalUnlock(hmem);
-        SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0)).is_ok()
+        if SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0)).is_ok() {
+            true
+        } else {
+            let _ = GlobalFree(hmem);
+            false
+        }
     }
 }
 
