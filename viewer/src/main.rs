@@ -74,7 +74,9 @@ fn main() {
             ..Default::default()
         };
         options.wgpu_options.supported_backends = *backends;
-        options.wgpu_options.desired_maximum_frame_latency = Some(1);
+        // Mac: two frames queued (three Metal drawables). With one, there are only two drawables: in
+        // full screen the display can hold one, so a slightly late frame waits a whole extra refresh.
+        options.wgpu_options.desired_maximum_frame_latency = Some(if cfg!(target_os = "macos") { 2 } else { 1 });
         log::info!("graphics: trying {backends:?}");
         let r = eframe::run_native("Sill Viewer", options, Box::new(|cc| {
             Ok(Box::new(app::App::new(cc, id.borrow_mut().take().expect("identity"))))
